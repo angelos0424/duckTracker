@@ -88,6 +88,8 @@ pub struct Record {
     /// Derived from an absent Rust receipt on a desktop page; not a disk status.
     #[serde(skip)]
     pub interrupted: bool,
+    #[serde(skip)]
+    public_attempt: Option<u32>,
     pub id: i64,
     pub url_id: String,
     pub url: String,
@@ -104,10 +106,35 @@ pub struct Record {
 }
 const UNOWNED: &str = "status IN ('queued','pending','downloading') AND NOT EXISTS (SELECT 1 FROM engine_jobs WHERE row_id=downloads.id)";
 const RECORD_COLUMNS: &str = "id,url_id,url,title,status,progress,start_time,end_time,file_path,file_size,error_message,created_at,unixepoch(end_time)-unixepoch(start_time)";
+// Legacy rows have no persisted public attempt, even when the bridge presents
+// their terminal status with a default attempt of 1.
+fn attempt_column(db: &Connection) -> Result<&'static str> {
+    Ok(if db.table_exists(None, "import_tasks")? {
+        "coalesce((SELECT public_attempt FROM engine_jobs WHERE row_id=downloads.id),
+                  (SELECT public_attempt FROM import_tasks WHERE row_id=downloads.id))"
+    } else if db.table_exists(None, "engine_jobs")? {
+        "(SELECT public_attempt FROM engine_jobs WHERE row_id=downloads.id)"
+    } else {
+        "NULL"
+    })
+}
+fn percent(progress: Option<f64>) -> u8 {
+    progress.unwrap_or_default().clamp(0., 100.) as u8
+}
+
+#[derive(Clone, Debug)]
+pub struct DeleteTarget {
+    pub row: i64,
+    pub url_id: String,
+    status: Status,
+    public_attempt: Option<u32>,
+}
+
 impl Record {
     fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             interrupted: false,
+            public_attempt: None,
             id: r.get(0)?,
             url_id: r.get(1)?,
             url: r.get(2)?,
@@ -121,6 +148,23 @@ impl Record {
             error_message: r.get(10)?,
             created_at: r.get(11)?,
             duration_seconds: r.get(12)?,
+        })
+    }
+    fn read_with_attempt(r: &Row<'_>) -> rusqlite::Result<Self> {
+        let mut record = Self::read(r)?;
+        record.public_attempt = r.get(13)?;
+        Ok(record)
+    }
+    pub fn delete_target(&self) -> Option<DeleteTarget> {
+        matches!(
+            self.status,
+            Status::Check | Status::Completed | Status::Failed | Status::Cancelled
+        )
+        .then(|| DeleteTarget {
+            row: self.id,
+            url_id: self.url_id.clone(),
+            status: self.status,
+            public_attempt: self.public_attempt,
         })
     }
 }
@@ -171,22 +215,24 @@ pub struct Page {
 }
 impl HistoryStore {
     pub fn by_id(&self, id: i64) -> Result<Option<Record>> {
+        let attempt = attempt_column(&self.db)?;
         Ok(self
             .db
             .query_row(
-                &format!("SELECT {RECORD_COLUMNS} FROM downloads WHERE id=?1"),
+                &format!("SELECT {RECORD_COLUMNS},{attempt} FROM downloads WHERE id=?1"),
                 [id],
-                Record::read,
+                Record::read_with_attempt,
             )
             .optional()?)
     }
     pub fn by_url_id(&self, url_id: &str) -> Result<Option<Record>> {
+        let attempt = attempt_column(&self.db)?;
         Ok(self
             .db
             .query_row(
-                &format!("SELECT {RECORD_COLUMNS} FROM downloads WHERE url_id=?1"),
+                &format!("SELECT {RECORD_COLUMNS},{attempt} FROM downloads WHERE url_id=?1"),
                 [url_id],
-                Record::read,
+                Record::read_with_attempt,
             )
             .optional()?)
     }
@@ -240,6 +286,7 @@ impl HistoryStore {
             None => String::new(),
         };
         let interrupted = if receipts { UNOWNED } else { "0" };
+        let attempt = attempt_column(&tx)?;
 
         let order = match query.sort {
             Sort::Newest => "start_time DESC,id DESC",
@@ -253,12 +300,12 @@ impl HistoryStore {
             let mut stmt = tx.prepare_cached(&format!(
                 "WITH page_ids AS MATERIALIZED (
                     SELECT id FROM downloads {clause} ORDER BY {order} LIMIT ?1 OFFSET ?2
-                 ) SELECT {RECORD_COLUMNS},{interrupted} FROM downloads WHERE id IN (SELECT id FROM page_ids) ORDER BY {order}"
+                 ) SELECT {RECORD_COLUMNS},{attempt},{interrupted} FROM downloads WHERE id IN (SELECT id FROM page_ids) ORDER BY {order}"
             ))?;
             let offset = i64::try_from(index * u64::from(query.size))?;
             let read = |r: &Row<'_>| {
-                let mut record = Record::read(r)?;
-                record.interrupted = r.get(13)?;
+                let mut record = Record::read_with_attempt(r)?;
+                record.interrupted = r.get(14)?;
                 Ok(record)
             };
             if let Some(s) = query
@@ -282,7 +329,18 @@ impl HistoryStore {
         })
     }
     /// Never touches a file path. An active or changed identity isn't deletable.
-    pub fn delete_finished(&self, id: i64, url_id: &str) -> Result<bool> {
-        Ok(self.db.execute("DELETE FROM downloads WHERE id=?1 AND url_id=?2 AND status IN ('check','completed','failed','cancelled')",params![id,url_id])? == 1)
+    pub fn delete_finished(&self, target: &DeleteTarget) -> Result<bool> {
+        let attempt = attempt_column(&self.db)?;
+        Ok(self.db.execute(
+            &format!(
+                "DELETE FROM downloads WHERE id=?1 AND url_id=?2 AND status=?3 AND {attempt} IS ?4"
+            ),
+            params![
+                target.row,
+                target.url_id,
+                target.status.key(),
+                target.public_attempt
+            ],
+        )? == 1)
     }
 }

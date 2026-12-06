@@ -6,7 +6,7 @@ import { BridgeClient, CACHE_LIMIT } from '../services/BridgeClient';
 
 // Real background listener, BridgeClient and mounted React roots. Only the
 // Chrome APIs and paired wire are fixtures; the SQLite/HTTP test is separate.
-test('live removal, socket reconnect and cold worker reconcile only mounted IDs', async () => {
+test('mounted toolbars reconcile removals and resolved imports across worker and socket reconnects', async () => {
   (global as any).IS_REACT_ACT_ENVIRONMENT = true;
   const binding = 'b'.repeat(36),
     id = 'a'.repeat(32);
@@ -43,7 +43,7 @@ test('live removal, socket reconnect and cold worker reconcile only mounted IDs'
   const posts: string[] = [];
   global.fetch = jest.fn(async (url: any, opts: any) => {
     const route = String(url).split('/').pop(),
-      { urlId } = JSON.parse(opts.body);
+      { urlId, attempt } = JSON.parse(opts.body);
     posts.push(route + ':' + (urlId || ''));
     let result: unknown;
     switch (route) {
@@ -55,6 +55,7 @@ test('live removal, socket reconnect and cold worker reconcile only mounted IDs'
         break;
       case 'download':
       case 'retry': {
+        if (route === 'retry') expect(attempt).toBe(rows.get(urlId)?.attempt);
         const row = make(urlId, 'pending', ++clock);
         rows.set(urlId, row);
         result = row;
@@ -315,6 +316,54 @@ test('live removal, socket reconnect and cold worker reconcile only mounted IDs'
     await click(fresh);
     expect(posts).toContain('retry:freshTab');
     expect(status(fresh)).toBe('pending');
+
+    const liveImport = await mount('liveImport');
+    const offlineImport = await mount('offlineImport');
+    expect(status(liveImport)).toBe('');
+    expect(status(offlineImport)).toBe('');
+    expect(posts).toEqual(
+      expect.arrayContaining(['task:liveImport', 'task:offlineImport'])
+    );
+
+    // Both caches have observed absence. A legacy attempt of 1 is stale.
+    const stale = make('liveImport', 'cancelled', 1);
+    broadcast.mockClear();
+    await act(async () =>
+      sockets[2].frame({ type: 'download-status', payload: stale })
+    );
+    await drain();
+    expect(broadcast).not.toHaveBeenCalled();
+    expect(status(liveImport)).toBe('');
+
+    const resolved = make('liveImport', 'cancelled', ++clock);
+    rows.set('liveImport', resolved);
+    await act(async () =>
+      sockets[2].frame({ type: 'download-status', payload: resolved })
+    );
+    await drain();
+    expect(broadcast).toHaveBeenCalledWith(1, {
+      action: 'download_status',
+      text: { task: resolved, binding },
+    });
+    expect(status(liveImport)).toBe('cancelled');
+
+    // This second resolution misses the socket. The mounted tab still knows
+    // the absent clock, so its reconnect lookup must advance past it.
+    sockets[2].close();
+    rows.set('offlineImport', make('offlineImport', 'cancelled', ++clock));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 1100));
+    });
+    await ready(sockets[3]);
+    expect(status(liveImport)).toBe('cancelled');
+    expect(status(offlineImport)).toBe('cancelled');
+    for (const key of ['liveImport', 'offlineImport']) {
+      expect(posts).not.toContain('download:' + key);
+      expect(posts).not.toContain('retry:' + key);
+    }
+    await click(offlineImport);
+    expect(posts).toContain('retry:offlineImport');
+    expect(status(offlineImport)).toBe('pending');
   } finally {
     await act(async () => roots.forEach((r) => r.unmount()));
     document.body.replaceChildren();

@@ -65,8 +65,11 @@ fn wal_snapshot_preserves_gaps_settings_paths_and_source_across_two_opens() -> R
         );
     }
     let h = HistoryStore::open(&profile)?;
-    assert!(!h.delete_finished(9, "other")?);
-    assert!(h.delete_finished(9, "finished")?);
+    let target = h.by_id(9)?.unwrap().delete_target().unwrap();
+    let mut wrong = target.clone();
+    wrong.url_id = "other".into();
+    assert!(!h.delete_finished(&wrong)?);
+    assert!(h.delete_finished(&target)?);
     assert!(h.by_url_id("finished")?.is_none());
     assert_eq!(fs::read(media)?, b"synthetic media sentinel");
     assert_eq!(fs::read(&source)?, source_bytes);
@@ -266,11 +269,12 @@ fn admissions_and_guarded_outcomes_do_not_confuse_checks_with_downloads() -> Res
     let rev = h.revision()?;
     assert!(writer.mark_checked("x", "u")?);
     assert_ne!(h.revision()?, rev);
-    let id = h.by_url_id("x")?.unwrap().id;
+    let checked = h.by_url_id("x")?.unwrap();
+    let id = checked.id;
     assert!(writer.admit("x", "u", Admission::Queued)?);
     assert!(!writer.admit("x", "u", Admission::Pending)?);
     assert!(!writer.mark_checked("x", "u")?);
-    assert!(!writer.delete_finished(id, "x")?);
+    assert!(!writer.delete_finished(&checked.delete_target().unwrap())?);
     assert!(!writer.progress(id, 15., None)?);
     assert!(writer.begin_download(id)?);
     assert!(writer.progress(id, 33.3, Some("result"))?);

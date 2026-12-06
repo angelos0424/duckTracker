@@ -9,7 +9,9 @@ use native::ShellMsg;
 mod tests;
 
 use ducktracker::desktop::{Adapter, Change, Desktop, default_settings, trusted_tool};
-use ducktracker::history::{HistoryStore, PAGE_SIZES, Page, PageQuery, Record, Sort, Status};
+use ducktracker::history::{
+    DeleteTarget, HistoryStore, PAGE_SIZES, Page, PageQuery, Record, Sort, Status,
+};
 use ducktracker_download_engine::{Quality, Settings, Source};
 use extension_bridge::{Attempt, Backend, Task as PublicTask};
 use iced::{
@@ -54,7 +56,7 @@ pub(crate) enum Message {
     Previous,
     Next,
     Details(i64),
-    RequestDelete(i64),
+    RequestDelete(DeleteTarget),
     CancelDelete,
     ConfirmDelete,
     AskResolve(i64, String, Status),
@@ -92,7 +94,7 @@ pub(crate) struct App {
     query: PageQuery,
     page: Option<Page>,
     detail: Option<i64>,
-    confirmation: Option<(i64, String)>,
+    confirmation: Option<DeleteTarget>,
     error: Option<String>,
     host: Option<Arc<Mutex<Desktop>>>,
     repair: Option<Box<ducktracker::history::SettingsRepair>>,
@@ -781,14 +783,8 @@ impl App {
                     .and_then(|r| self.adapter.as_ref()?.task(&r.url_id).ok().flatten());
                 return;
             }
-            Message::RequestDelete(id) => {
-                if let Some(record) = self
-                    .page
-                    .as_ref()
-                    .and_then(|p| p.rows.iter().find(|r| r.id == id && !r.status.active()))
-                {
-                    self.confirmation = Some((id, record.url_id.clone()));
-                }
+            Message::RequestDelete(target) => {
+                self.confirmation = Some(target);
                 return;
             }
             Message::CancelDelete => {
@@ -796,9 +792,8 @@ impl App {
                 return;
             }
             Message::ConfirmDelete => {
-                if let (Some((id, key)), Some(adapter)) = (self.confirmation.take(), &self.adapter)
-                {
-                    match adapter.delete(id, &key) {
+                if let (Some(target), Some(adapter)) = (self.confirmation.take(), &self.adapter) {
+                    match adapter.delete(&target) {
                         Ok(true) => {}
                         Ok(false) => {
                             self.reload();
@@ -995,12 +990,13 @@ impl App {
         if let Some((id, key, _)) = &self.resolve_prompt {
             screen=screen.push(column![text(format!("#{id} ({key}) · {}",self.tr("Mark this import cancelled? It will not stop or start any process. The original details are kept.","가져온 기록을 취소로 표시할까요? 프로세스를 중지하거나 시작하지 않으며 원래 세부 정보는 보존됩니다."))),row![button(self.tr("Keep interrupted","그대로 두기")).on_press(Message::KeepImport),button(self.tr("Mark cancelled","취소로 표시")).on_press(Message::ConfirmResolve)].spacing(8)].spacing(6));
         }
-        if let Some((id, key)) = &self.confirmation {
+        if let Some(target) = &self.confirmation {
             screen = screen.push(
                 container(
                     column![
                         text(format!(
-                            "Delete record #{id} ({key})? The media file will be kept."
+                            "Delete record #{} ({})? The media file will be kept.",
+                            target.row, target.url_id
                         )),
                         row![
                             button("Keep record").on_press(Message::CancelDelete),
@@ -1143,9 +1139,11 @@ impl App {
                 }
                 details = details.push(actions);
             }
-            if !r.status.active() && self.adapter.is_some() {
+            if self.adapter.is_some()
+                && let Some(target) = r.delete_target()
+            {
                 details = details
-                    .push(button("Delete from history…").on_press(Message::RequestDelete(r.id)));
+                    .push(button("Delete from history…").on_press(Message::RequestDelete(target)));
             }
         }
         container(details.spacing(5))

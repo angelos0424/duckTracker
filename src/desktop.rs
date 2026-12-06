@@ -2,7 +2,7 @@
 //! its adapter. Retiring a listener never drops or restarts the scheduler.
 pub use crate::history::scheduler::Change;
 use crate::history::{
-    HistoryStore, SettingsRepair,
+    DeleteTarget, HistoryStore, SettingsRepair,
     scheduler::{Scheduler, SqlStore},
 };
 use crate::preferences::Preferences;
@@ -81,13 +81,13 @@ impl Adapter {
             .ok_or(wire::Failure::NotFound)?
             .0)
     }
-    pub fn delete(&self, row: i64, id: &str) -> Result<bool> {
+    pub fn delete(&self, target: &DeleteTarget) -> Result<bool> {
         let o = self.lock()?;
         // Sample the clock under the same owner lock as delete and re-admission.
         let through = o.history.attempt_clock()?;
-        let changed = o.history.delete_finished(row, id)?;
+        let changed = o.history.delete_finished(target)?;
         if changed {
-            if let Some(url_id) = ContentId::parse(id) {
+            if let Some(url_id) = ContentId::parse(&target.url_id) {
                 let _ = self.removals.send(wire::Removal {
                     url_id,
                     through_attempt: through,
@@ -104,7 +104,10 @@ impl Adapter {
         key: &str,
         status: crate::history::Status,
     ) -> Result<()> {
-        self.lock()?.history.resolve_import(row, key, status)?;
+        let mut o = self.lock()?;
+        if let Some(task) = o.history.resolve_import(row, key, status)? {
+            let _ = self.tasks.send(task);
+        }
         let _ = self.changes.send(Change::Rows);
         Ok(())
     }

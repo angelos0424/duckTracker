@@ -125,10 +125,14 @@ fn validate_schema(db: &Connection, private: bool) -> Result<i32> {
             let name = tokens(ddl)[2].clone();
             expected.insert(name.clone(), definition(&name, ddl));
         }
-    }
-    if private && actual.contains_key("engine_jobs") && actual.contains_key("import_resolutions") {
-        let name = "import_resolutions";
-        expected.insert(name.into(), definition(name, super::recovery::RESOLUTIONS));
+        for (name, ddl) in [
+            ("import_resolutions", super::recovery::RESOLUTIONS),
+            ("import_tasks", super::recovery::IMPORT_TASKS),
+        ] {
+            if actual.contains_key(name) {
+                expected.insert(name.into(), definition(name, ddl));
+            }
+        }
     }
     ensure!(
         actual == expected,

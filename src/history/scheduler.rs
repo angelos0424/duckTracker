@@ -29,7 +29,13 @@ fn projected(s: Status) -> HistoryStatus {
         Status::Cancelled => HistoryStatus::Cancelled,
     }
 }
-fn public(id: &str, s: HistoryStatus, attempt: u32, revision: u32, percent: u8) -> Result<Task> {
+pub(super) fn public(
+    url_id: ContentId,
+    s: HistoryStatus,
+    attempt: u32,
+    revision: u32,
+    percent: u8,
+) -> Result<Task> {
     use extension_bridge::Status as S;
     let status = match s {
         HistoryStatus::Check | HistoryStatus::Interrupted => anyhow::bail!("not a task"),
@@ -41,13 +47,20 @@ fn public(id: &str, s: HistoryStatus, attempt: u32, revision: u32, percent: u8) 
         HistoryStatus::Queued => S::Queued,
     };
     Ok(Task {
-        url_id: ContentId::parse(id).context("invalid ID")?,
+        url_id,
         status,
         attempt,
         revision,
         percent,
         error: (s == HistoryStatus::Failed).then(|| "Download failed. See desktop details.".into()),
     })
+}
+pub(super) fn advance_clock(db: &Connection) -> rusqlite::Result<u32> {
+    db.query_row(
+        "UPDATE engine_clock SET value=value+1 WHERE singleton=1 RETURNING value",
+        [],
+        |r| r.get(0),
+    )
 }
 #[derive(Clone, Debug)]
 pub enum Change {
@@ -84,9 +97,12 @@ impl SqlStore {
         lease
             .try_lock()
             .context("This profile already has an owner, or cannot be locked")?;
-        if !h.db.table_exists(None, "engine_jobs")? {
+        if !h.db.table_exists(None, "import_tasks")? {
             let tx = h.db.transaction()?;
-            tx.execute_batch(super::profile::PRIVATE)?;
+            if !tx.table_exists(None, "engine_jobs")? {
+                tx.execute_batch(super::profile::PRIVATE)?;
+            }
+            tx.execute_batch(super::recovery::IMPORT_TASKS)?;
             tx.commit()?;
         }
         Ok(Self {
@@ -223,19 +239,18 @@ impl SqlStore {
                     .context("revision exhausted")?,
             )
         } else {
-            (
-                tx.query_row(
-                    "UPDATE engine_clock SET value=value+1 WHERE singleton=1 RETURNING value",
-                    [],
-                    |r| r.get::<_, u32>(0),
-                )?,
-                1,
-            )
+            (advance_clock(&tx)?, 1)
         };
         let progress_only =
             same.is_some_and(|o| o.state == "downloading" && j.status == Status::Downloading);
         let title_changed = same.is_some_and(|o| o.title.as_deref().unwrap_or_default() != j.title);
-        let task = public(j.source.id(), status, attempt, revision, j.progress)?;
+        let task = public(
+            ContentId::parse(j.source.id()).context("invalid ID")?,
+            status,
+            attempt,
+            revision,
+            j.progress,
+        )?;
         let path = j
             .files
             .first()
@@ -410,7 +425,38 @@ impl HistoryStore {
         &self,
         id: &str,
     ) -> Result<Option<(Task, ducktracker_download_engine::Attempt)>> {
-        self.db.query_row("SELECT d.id,d.status,d.progress,coalesce(e.generation,1),coalesce(e.public_attempt,1),coalesce(e.revision,1) FROM downloads d LEFT JOIN engine_jobs e ON e.row_id=d.id WHERE d.url_id=? AND (e.row_id IS NOT NULL OR d.status IN ('cancelled','completed','failed'))",[id],|r|Ok((read_u64(r,0)?,HistoryStatus::read(r,1)?,r.get::<_,Option<f64>>(2)?,read_u64(r,3)?,r.get(4)?,r.get(5)?))).optional()?.map(|(row,status,p,generation,a,v)| Ok((public(id,status,a,v,p.unwrap_or_default().clamp(0.,100.) as u8)?,ducktracker_download_engine::Attempt{row,generation}))).transpose()
+        let mut stmt = self.db.prepare_cached(
+            "SELECT d.id,d.status,d.progress,coalesce(e.generation,1),
+                    coalesce(e.public_attempt,i.public_attempt,1),coalesce(e.revision,1)
+             FROM downloads d LEFT JOIN engine_jobs e ON e.row_id=d.id
+             LEFT JOIN import_tasks i ON i.row_id=d.id
+             WHERE d.url_id=? AND (e.row_id IS NOT NULL OR d.status IN ('cancelled','completed','failed'))",
+        )?;
+        stmt.query_row([id], |r| {
+            Ok((
+                read_u64(r, 0)?,
+                HistoryStatus::read(r, 1)?,
+                r.get(2)?,
+                read_u64(r, 3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .optional()?
+        .map(|(row, status, progress, generation, attempt, revision)| {
+            let task = public(
+                ContentId::parse(id).context("invalid ID")?,
+                status,
+                attempt,
+                revision,
+                super::percent(progress),
+            )?;
+            Ok((
+                task,
+                ducktracker_download_engine::Attempt { row, generation },
+            ))
+        })
+        .transpose()
     }
     pub(crate) fn attempt_clock(&self) -> Result<u32> {
         Ok(self.db.query_row(
@@ -422,9 +468,13 @@ impl HistoryStore {
     pub(crate) fn task_state(&self, id: &ContentId) -> Result<extension_bridge::TaskState> {
         // Legacy terminal receipts can be returned by start/retry too. Do not
         // invent a running worker for an imported unfinished or check-only row.
-        let mut stmt = self.db.prepare_cached("SELECT d.url_id,d.status,coalesce(d.progress,0),coalesce(e.public_attempt,1),coalesce(e.revision,1)
-            FROM downloads d LEFT JOIN engine_jobs e ON e.row_id=d.id WHERE d.url_id=?
-            AND (e.row_id IS NOT NULL OR d.status IN ('failed','completed','cancelled'))")?;
+        let mut stmt = self.db.prepare_cached(
+            "SELECT d.url_id,d.status,coalesce(d.progress,0),
+                    coalesce(e.public_attempt,i.public_attempt,1),coalesce(e.revision,1)
+             FROM downloads d LEFT JOIN engine_jobs e ON e.row_id=d.id
+             LEFT JOIN import_tasks i ON i.row_id=d.id
+             WHERE d.url_id=? AND (e.row_id IS NOT NULL OR d.status IN ('cancelled','completed','failed'))",
+        )?;
         let mut rows = stmt.query([id.as_str()])?;
         Ok(extension_bridge::TaskState {
             task: rows.next()?.map(Self::read_public).transpose()?,
@@ -433,11 +483,11 @@ impl HistoryStore {
     }
     fn read_public(r: &rusqlite::Row<'_>) -> Result<Task> {
         public(
-            &r.get::<_, String>(0)?,
+            ContentId::parse(&r.get::<_, String>(0)?).context("invalid ID")?,
             HistoryStatus::read(r, 1)?,
             r.get(3)?,
             r.get(4)?,
-            r.get::<_, f64>(2)?.clamp(0., 100.) as u8,
+            super::percent(Some(r.get(2)?)),
         )
     }
     pub(crate) fn current_tasks(&self) -> Result<Vec<Task>> {

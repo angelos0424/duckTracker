@@ -222,11 +222,12 @@ async fn missed_terminals_and_deleted_retry_across_reconnect_and_readmission() -
     ))
     .await?;
     assert_eq!(frame(&mut ws).await?["data"], json!([C]));
-    let row = HistoryStore::open(&dir.join("profile"))?
+    let delete = HistoryStore::open(&dir.join("profile"))?
         .by_url_id(A)?
         .context("row")?
-        .id;
-    assert!(host.adapter().delete(row, A)?);
+        .delete_target()
+        .context("terminal record")?;
+    assert!(host.adapter().delete(&delete)?);
     let removed = frame(&mut ws).await?;
     assert_eq!(removed["type"], "download-removed");
     assert_eq!(removed["payload"]["urlId"], A);
@@ -256,6 +257,65 @@ async fn missed_terminals_and_deleted_retry_across_reconnect_and_readmission() -
             .lines()
             .count(),
         2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn resolved_import_is_published_above_the_absent_clock_and_survives_reconnect() -> Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let profile = dir.join("profile");
+    let history = HistoryStore::open(&profile)?;
+    history.admit(
+        A,
+        &format!("https://youtu.be/{A}"),
+        ducktracker::history::Admission::Queued,
+    )?;
+    let row = history.by_url_id(A)?.context("imported row")?;
+    let mut host = open(dir)?;
+    let w = Wire::pair(&mut host).await?;
+    let mut ws = w.socket().await?;
+    let absent = w.state(A).await?;
+    assert_eq!(absent["task"], Value::Null);
+    let a = host.adapter();
+    a.resolve_import(row.id, A, row.status)?;
+    let event = frame(&mut ws).await?;
+    assert_eq!(event["type"], "download-status");
+    let cancelled = &event["payload"];
+    assert_eq!(cancelled["urlId"], A);
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(cancelled["attempt"].as_u64().unwrap() > absent["throughAttempt"].as_u64().unwrap());
+    assert_eq!(&w.state(A).await?["task"], cancelled);
+
+    drop(ws);
+    let _reconnected = w.socket().await?;
+    assert_eq!(&w.state(A).await?["task"], cancelled);
+    assert_eq!(w.ok("downloads", json!({})).await?, json!([]));
+    assert_eq!(w.ok("download", start(A)).await?, *cancelled);
+    assert_eq!(
+        w.post(
+            "retry",
+            json!({"urlId":A,"attempt":absent["throughAttempt"]})
+        )
+        .send()
+        .await?
+        .status(),
+        409
+    );
+    assert!(!dir.join(format!("{A}.runs")).exists());
+    fs::write(dir.join(format!("{A}.mode")), "ok")?;
+    let next = w
+        .ok("retry", json!({"urlId":A,"attempt":cancelled["attempt"]}))
+        .await?;
+    assert!(next["attempt"].as_u64().unwrap() > cancelled["attempt"].as_u64().unwrap());
+    assert_eq!(wait(&w, A, "completed").await?["attempt"], next["attempt"]);
+    assert_eq!(
+        fs::read_to_string(dir.join(format!("{A}.runs")))?
+            .lines()
+            .count(),
+        1
     );
     Ok(())
 }

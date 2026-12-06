@@ -1,7 +1,7 @@
 //! Explicit private-copy operations. Neither path can call the worker or a listener.
 use super::{
     HistoryStore, Record, Status, UNOWNED,
-    scheduler::{SqlStore, decode_settings},
+    scheduler::{SqlStore, advance_clock, decode_settings, public},
 };
 use anyhow::{Context, Result, ensure};
 use ducktracker_download_engine::Settings;
@@ -9,9 +9,15 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 pub(super) const RESOLUTIONS: &str = "CREATE TABLE import_resolutions (row_id INTEGER PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE, original_record TEXT NOT NULL)";
+pub(super) const IMPORT_TASKS: &str = "CREATE TABLE import_tasks (row_id INTEGER PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE, public_attempt INTEGER NOT NULL)";
 
 impl HistoryStore {
-    pub(crate) fn resolve_import(&mut self, id: i64, key: &str, status: Status) -> Result<()> {
+    pub(crate) fn resolve_import(
+        &mut self,
+        id: i64,
+        key: &str,
+        status: Status,
+    ) -> Result<Option<extension_bridge::Task>> {
         ensure!(status.active(), "Not an active history status");
         let tx = self.db.transaction()?;
         let record = tx
@@ -33,8 +39,23 @@ impl HistoryStore {
             params![id, serde_json::to_string(&record)?],
         )?;
         ensure!(tx.execute(&format!("UPDATE downloads SET status='cancelled' WHERE id=?1 AND url_id=?2 AND status=?3 AND {UNOWNED}"),params![id,key,status.key()])? == 1,"Record changed");
+        // A point lookup could already have observed this ID as absent. Give
+        // the resolution a public attempt without creating an engine receipt.
+        let attempt = advance_clock(&tx)?;
+        tx.execute("INSERT INTO import_tasks VALUES(?,?)", params![id, attempt])?;
+        let task = extension_bridge::ContentId::parse(key)
+            .map(|id| {
+                public(
+                    id,
+                    Status::Cancelled,
+                    attempt,
+                    1,
+                    super::percent(record.progress),
+                )
+            })
+            .transpose()?;
         tx.commit()?;
-        Ok(())
+        Ok(task)
     }
     /// Only hydrate an archived snapshot for an open detail, never an entire page.
     pub fn original_import(&self, id: i64) -> Result<Option<Record>> {

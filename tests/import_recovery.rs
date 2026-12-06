@@ -215,15 +215,18 @@ fn resolve_is_identity_and_receipt_guarded_then_explicit_retry_owns_one_fresh_at
         .rows
         .is_empty()
     );
+    let url_id = ContentId::parse(ID).unwrap();
+    let missing = a.lookup(&url_id).unwrap();
+    assert!(missing.task.is_none());
     let at = Attempt {
-        url_id: ContentId::parse(ID).unwrap(),
-        attempt: 1,
+        url_id: url_id.clone(),
+        attempt: missing.through_attempt,
     };
     assert!(a.task(ID)?.is_none());
     assert!(a.stop(at.clone()).is_err());
     assert!(a.retry(at.clone()).is_err());
     assert!(a.submit(&orig.url, None).is_err());
-    assert!(!a.delete(9, ID)?);
+    assert!(page.rows.iter().all(|row| row.delete_target().is_none()));
     assert!(a.resolve_import(9, ID, Status::Pending).is_err());
     assert!(a.resolve_import(2, ID, Status::Downloading).is_err());
     assert!(
@@ -232,31 +235,70 @@ fn resolve_is_identity_and_receipt_guarded_then_explicit_retry_owns_one_fresh_at
     );
     assert!(a.resolve_import(2, "BBBBBBBBBBB", Status::Check).is_err());
     let db = f.db()?;
-    db.execute_batch("CREATE TRIGGER abort_resolve BEFORE UPDATE ON downloads BEGIN SELECT RAISE(ABORT,'fixture'); END")?;
+    let mut events = a.subscribe();
+    db.execute_batch("CREATE TRIGGER abort_resolve BEFORE INSERT ON import_tasks BEGIN SELECT RAISE(ABORT,'fixture'); END")?;
     assert!(a.resolve_import(9, ID, Status::Downloading).is_err());
     assert_eq!(h.by_id(9)?, Some(orig.clone()));
     assert!(h.original_import(9)?.is_none());
+    assert_eq!(
+        a.lookup(&url_id).unwrap().through_attempt,
+        missing.through_attempt
+    );
+    assert!(events.try_recv().is_err());
     db.execute_batch("DROP TRIGGER abort_resolve")?;
     a.resolve_import(9, ID, Status::Downloading)?;
     assert!(a.resolve_import(9, ID, Status::Downloading).is_err());
     assert_eq!(h.original_import(9)?, Some(orig.clone()));
     let mut resolved = orig.clone();
     resolved.status = Status::Cancelled;
-    assert_eq!(h.by_id(9)?, Some(resolved));
+    assert_eq!(
+        serde_json::to_value(h.by_id(9)?.unwrap())?,
+        serde_json::to_value(resolved)?
+    );
+    let cancelled = events.try_recv()?;
+    assert_eq!(cancelled.status, extension_bridge::Status::Cancelled);
+    assert_eq!(cancelled.revision, 1);
+    assert!(cancelled.attempt > missing.through_attempt);
+    let resolved_attempt = Attempt {
+        url_id: url_id.clone(),
+        attempt: cancelled.attempt,
+    };
+    assert_eq!(
+        a.lookup(&url_id).unwrap().task.unwrap().attempt,
+        cancelled.attempt
+    );
+    assert!(a.retry(at.clone()).is_err());
+    assert_eq!(a.submit(&orig.url, None)?.attempt, cancelled.attempt);
     assert!(a.current().unwrap().is_empty());
+    assert!(!db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM engine_jobs WHERE row_id=9)",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?);
     host.shutdown()?;
     f.no_child()?;
     let Startup::Ready(mut host) = f.prepare()? else {
         bail!("should reopen")
     };
     let a = host.adapter();
+    assert_eq!(
+        a.lookup(&url_id).unwrap().task.unwrap().attempt,
+        cancelled.attempt
+    );
+    assert_eq!(
+        a.submit(&orig.url, None)?.status,
+        extension_bridge::Status::Cancelled
+    );
+    f.no_child()?;
     let hpath = f.tmp.path();
     fs::write(hpath.join(format!("{ID}.mode")), "hold")?;
-    let next = a.retry(at.clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    assert!(next.attempt > at.attempt);
+    let next = a
+        .retry(resolved_attempt.clone())
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert!(next.attempt > resolved_attempt.attempt);
     wait_for(|| hpath.join(format!("{ID}.ready")).exists())?;
-    assert!(a.stop(at.clone()).is_err());
-    assert!(a.retry(at).is_err());
+    assert!(a.stop(resolved_attempt.clone()).is_err());
+    assert!(a.retry(resolved_attempt).is_err());
     assert!(a.resolve_import(9, ID, Status::Downloading).is_err());
     let p = h.desktop_page(PageQuery {
         status: Some(Status::Downloading),

@@ -396,9 +396,10 @@ async fn missing_file_fifo_retry_restart_cancel_and_deleted_attempt_is_never_reu
         "cancelled"
     );
     let row = r.row(B)?;
+    let delete = row.delete_target().unwrap();
     let final_path = row.file_path.unwrap();
     assert_eq!(r.runs(B)?.len(), 2);
-    assert!(a.delete(row.id, B)?);
+    assert!(a.delete(&delete)?);
     assert_eq!(fs::read(&final_path)?, b"synthetic merged fixture");
     assert!(a.task(B)?.is_none());
     assert!(!a.current().unwrap().iter().any(|t| t.url_id.as_str() == B));
