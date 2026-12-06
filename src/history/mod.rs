@@ -1,5 +1,7 @@
 //! Electron-compatible history in a private, independently owned SQLite profile.
 mod profile;
+mod recovery;
+pub use recovery::SettingsRepair;
 pub(crate) mod scheduler;
 mod writes;
 pub use profile::{DB_NAME, default_profile};
@@ -13,8 +15,12 @@ pub struct HistoryStore {
     db: Connection,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum Status {
+    /// Desktop-only facet; never accepted in the Electron status column.
+    Interrupted,
     Pending,
     Queued,
     Downloading,
@@ -35,6 +41,7 @@ impl Status {
     ];
     pub fn key(self) -> &'static str {
         match self {
+            Self::Interrupted => "interrupted",
             Self::Pending => "pending",
             Self::Queued => "queued",
             Self::Downloading => "downloading",
@@ -64,6 +71,7 @@ impl Status {
 impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Interrupted => "Interrupted",
             Self::Pending => "Pending",
             Self::Queued => "Queued",
             Self::Downloading => "Downloading",
@@ -75,8 +83,11 @@ impl fmt::Display for Status {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Record {
+    /// Derived from an absent Rust receipt on a desktop page; not a disk status.
+    #[serde(skip)]
+    pub interrupted: bool,
     pub id: i64,
     pub url_id: String,
     pub url: String,
@@ -91,10 +102,12 @@ pub struct Record {
     pub created_at: Option<String>,
     pub duration_seconds: Option<i64>,
 }
-const SELECT_RECORD: &str = "SELECT id,url_id,url,title,status,progress,start_time,end_time,file_path,file_size,error_message,created_at,unixepoch(end_time)-unixepoch(start_time) FROM downloads";
+const UNOWNED: &str = "status IN ('queued','pending','downloading') AND NOT EXISTS (SELECT 1 FROM engine_jobs WHERE row_id=downloads.id)";
+const RECORD_COLUMNS: &str = "id,url_id,url,title,status,progress,start_time,end_time,file_path,file_size,error_message,created_at,unixepoch(end_time)-unixepoch(start_time)";
 impl Record {
     fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
+            interrupted: false,
             id: r.get(0)?,
             url_id: r.get(1)?,
             url: r.get(2)?,
@@ -160,14 +173,18 @@ impl HistoryStore {
     pub fn by_id(&self, id: i64) -> Result<Option<Record>> {
         Ok(self
             .db
-            .query_row(&format!("{SELECT_RECORD} WHERE id=?1"), [id], Record::read)
+            .query_row(
+                &format!("SELECT {RECORD_COLUMNS} FROM downloads WHERE id=?1"),
+                [id],
+                Record::read,
+            )
             .optional()?)
     }
     pub fn by_url_id(&self, url_id: &str) -> Result<Option<Record>> {
         Ok(self
             .db
             .query_row(
-                &format!("{SELECT_RECORD} WHERE url_id=?1"),
+                &format!("SELECT {RECORD_COLUMNS} FROM downloads WHERE url_id=?1"),
                 [url_id],
                 Record::read,
             )
@@ -179,26 +196,51 @@ impl HistoryStore {
         Ok(self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
     }
     pub fn page(&mut self, query: PageQuery) -> Result<Page> {
+        self.query_page(query, false)
+    }
+    /// Read missing receipt + original row in one snapshot. Never infer live work from
+    /// an imported status. Keep the stored status available for details and guarded writes.
+    pub fn desktop_page(&mut self, query: PageQuery) -> Result<Page> {
+        let receipts = self.db.table_exists(None, "engine_jobs")?;
+        self.query_page(query, receipts)
+    }
+    fn query_page(&mut self, query: PageQuery, receipts: bool) -> Result<Page> {
         ensure!(PAGE_SIZES.contains(&query.size), "Unsupported page size");
         let tx = self.db.transaction()?;
         let revision = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        let counts = tx
+        let mut counts = tx
             .prepare("SELECT status,COUNT(*) FROM downloads GROUP BY status")?
             .query_map([], |r| {
                 Ok((Status::read(r, 0)?, r.get::<_, i64>(1)? as u64))
             })?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        if receipts {
+            let sql =
+                format!("SELECT status,COUNT(*) FROM downloads WHERE {UNOWNED} GROUP BY status");
+            for item in tx.prepare(&sql)?.query_map([], |r| {
+                Ok((Status::read(r, 0)?, r.get::<_, i64>(1)? as u64))
+            })? {
+                let (status, n) = item?;
+                *counts.get_mut(&status).expect("same read transaction") -= n;
+                *counts.entry(Status::Interrupted).or_default() += n;
+            }
+        }
         let total = counts.values().sum();
         let matches = query
             .status
             .map_or(total, |s| *counts.get(&s).unwrap_or(&0));
         let pages = matches.div_ceil(u64::from(query.size)).max(1);
         let index = query.index.min(pages - 1);
-        let clause = if query.status.is_some() {
-            "WHERE status=?3"
-        } else {
-            ""
+        let clause = match query.status {
+            Some(Status::Interrupted) if receipts => format!("WHERE {UNOWNED}"),
+            Some(status) if receipts && status.active() => {
+                format!("WHERE status=?3 AND NOT ({UNOWNED})")
+            }
+            Some(_) => "WHERE status=?3".into(),
+            None => String::new(),
         };
+        let interrupted = if receipts { UNOWNED } else { "0" };
+
         let order = match query.sort {
             Sort::Newest => "start_time DESC,id DESC",
             Sort::Oldest => "start_time ASC,id ASC",
@@ -211,13 +253,21 @@ impl HistoryStore {
             let mut stmt = tx.prepare_cached(&format!(
                 "WITH page_ids AS MATERIALIZED (
                     SELECT id FROM downloads {clause} ORDER BY {order} LIMIT ?1 OFFSET ?2
-                 ) {SELECT_RECORD} WHERE id IN (SELECT id FROM page_ids) ORDER BY {order}"
+                 ) SELECT {RECORD_COLUMNS},{interrupted} FROM downloads WHERE id IN (SELECT id FROM page_ids) ORDER BY {order}"
             ))?;
             let offset = i64::try_from(index * u64::from(query.size))?;
-            if let Some(s) = query.status {
-                stmt.query_map(params![query.size, offset, s.key()], Record::read)?
+            let read = |r: &Row<'_>| {
+                let mut record = Record::read(r)?;
+                record.interrupted = r.get(13)?;
+                Ok(record)
+            };
+            if let Some(s) = query
+                .status
+                .filter(|s| !receipts || *s != Status::Interrupted)
+            {
+                stmt.query_map(params![query.size, offset, s.key()], read)?
             } else {
-                stmt.query_map(params![query.size, offset], Record::read)?
+                stmt.query_map(params![query.size, offset], read)?
             }
             .collect::<rusqlite::Result<Vec<_>>>()?
         };

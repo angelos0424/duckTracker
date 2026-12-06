@@ -2,7 +2,7 @@
 //! its adapter. Retiring a listener never drops or restarts the scheduler.
 pub use crate::history::scheduler::Change;
 use crate::history::{
-    HistoryStore,
+    HistoryStore, SettingsRepair,
     scheduler::{Scheduler, SqlStore},
 };
 use crate::preferences::Preferences;
@@ -88,6 +88,17 @@ impl Adapter {
         }
         Ok(changed)
     }
+    /// Desktop-only action; never submitted as a stop/retry to the engine.
+    pub fn resolve_import(
+        &self,
+        row: i64,
+        key: &str,
+        status: crate::history::Status,
+    ) -> Result<()> {
+        self.lock()?.history.resolve_import(row, key, status)?;
+        let _ = self.changes.send(Change::Rows);
+        Ok(())
+    }
     pub fn preferences(&self) -> Result<Preferences> {
         self.lock()?.history.desktop_preferences()
     }
@@ -159,6 +170,10 @@ impl Backend for Adapter {
         self.tasks.subscribe()
     }
 }
+pub enum Startup {
+    Ready(Desktop),
+    Repair(Box<SettingsRepair>),
+}
 pub struct Desktop {
     adapter: Arc<Adapter>,
     bridge: Option<(String, Bridge)>,
@@ -177,11 +192,29 @@ impl Desktop {
         defaults: Settings,
         notify: impl Fn(Notice, NotificationPolicy) + Send + 'static,
     ) -> Result<Self> {
+        match Self::prepare(profile, tool, defaults, notify)? {
+            Startup::Ready(d) => Ok(d),
+            Startup::Repair(r) => anyhow::bail!("Settings need repair: {}", r.reason()),
+        }
+    }
+    pub fn prepare(
+        profile: &Path,
+        tool: &Path,
+        defaults: Settings,
+        notify: impl Fn(Notice, NotificationPolicy) + Send + 'static,
+    ) -> Result<Startup> {
         let tasks = broadcast::channel(256).0;
         let changes = broadcast::channel(256).0;
         let store = SqlStore::open(profile, defaults.clone(), tasks.clone(), changes.clone())?;
         let history = HistoryStore::open(profile)?;
         let policy = NotificationPolicy::new(history.desktop_preferences()?.show_notifications);
+        // Verify all other persisted configuration before offering a settings-only write.
+        history.port()?;
+        history.trusted_extension()?;
+        let store = match SettingsRepair::inspect(store, &defaults)? {
+            Ok(store) => store,
+            Err(repair) => return Ok(Startup::Repair(Box::new(repair))),
+        };
         let p = policy.clone();
         let engine = Scheduler::open(store, tool, defaults, move |event| {
             use ducktracker_download_engine::{Event, Status};
@@ -232,14 +265,14 @@ impl Desktop {
                 }
                 fault.map_or(Ok(()), |e| Err(e.into()))
             })?;
-        Ok(Self {
+        Ok(Startup::Ready(Self {
             adapter,
             bridge: None,
             stop: Some(tx),
             ticker: Some(ticker),
             tool: tool.to_owned(),
             policy,
-        })
+        }))
     }
     pub fn adapter(&self) -> Arc<Adapter> {
         self.adapter.clone()
