@@ -65,15 +65,11 @@ export const setItems = async (urlIds: string[]) => {
   try {
     const historySet = await getItem();
 
-    // 중복 체크
-    for (const urlId of urlIds) {
-      if (!historySet.data.includes(urlId)) {
-        historySet.data.push(urlId);
-      }
+    const data = [...new Set([...historySet.data, ...urlIds])];
+    if (data.length !== historySet.data.length || data.some((id,i)=>id !== historySet.data[i])) {
+      historySet.data=data;
+      await chrome.storage.local.set({ history: historySet });
     }
-
-    // 실제 저장
-    await chrome.storage.local.set({ history: historySet });
 
     return {
       success: true,
@@ -81,7 +77,6 @@ export const setItems = async (urlIds: string[]) => {
       data: historySet
     };
   } catch (e: any) {
-    console.error('저장 에러', e);
     error = e.message as string;
 
     return {
@@ -103,7 +98,6 @@ export const setItem = async (urlId: string, title: string) => {
       historySet.data.push(urlId);
     } else {
       // remove item
-      console.log('remove item', urlId);
       historySet.data = historySet.data.filter(id => id !== urlId);
     }
 
@@ -116,7 +110,6 @@ export const setItem = async (urlId: string, title: string) => {
       data: historySet
     };
   } catch (e: any) {
-    console.error('저장 에러', e);
     error = e.message as string;
 
     return {
@@ -139,13 +132,12 @@ export const deleteItem = async (urlId: string) => {
 
     return true;
   } catch (error) {
-    console.error('삭제 에러', error);
     return false;
   }
 }
 
 export const deleteAllItem = async () => {
-  await chrome.storage.local.clear();
+  await chrome.storage.local.remove('history');
   return true;
 }
 
@@ -154,7 +146,6 @@ export const restoreHistory = async (historyData: string[]): Promise<IResponse> 
     await chrome.storage.local.set({ history: { data: historyData } });
     return { success: true };
   } catch (error: any) {
-    console.error('Restore failed:', error);
     return { success: false, error: error.message as string };
   }
 };
@@ -180,7 +171,6 @@ export const setItemWithSet = async (urlId: string) => {
       data: updatedHistory
     };
   } catch (e: any) {
-    console.error('저장 에러', e);
     error = e.message as string;
 
     return {

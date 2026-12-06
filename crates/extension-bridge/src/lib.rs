@@ -1,0 +1,265 @@
+//! Opt-in loopback transport. No listener, DB or job runner is created on import.
+mod auth;
+mod protocol;
+mod socket;
+use auth::Auth;
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Request, State, WebSocketUpgrade},
+    http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+pub use protocol::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex, MutexGuard},
+};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, oneshot},
+};
+
+type Http<T> = std::result::Result<T, StatusCode>;
+struct Context {
+    backend: Arc<dyn Backend>,
+    auth: Mutex<Auth>,
+    authority: String,
+    origin: String,
+    sockets: Arc<Semaphore>,
+}
+impl Context {
+    fn auth(&self) -> MutexGuard<'_, Auth> {
+        self.auth.lock().unwrap()
+    }
+    fn authorized(&self, h: &HeaderMap) -> Http<MutexGuard<'_, Auth>> {
+        let a = self.auth();
+        if one(h, "authorization")
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .is_some_and(|s| a.allows(s))
+        {
+            Ok(a)
+        } else {
+            Err(StatusCode::UNAUTHORIZED)
+        }
+    }
+}
+fn one<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut v = h.get_all(name).iter();
+    let out = v.next()?.to_str().ok()?;
+    v.next().is_none().then_some(out)
+}
+impl From<Failure> for StatusCode {
+    fn from(f: Failure) -> Self {
+        match f {
+            Failure::NotFound => Self::NOT_FOUND,
+            Failure::Conflict => Self::CONFLICT,
+            Failure::Unavailable => Self::SERVICE_UNAVAILABLE,
+        }
+    }
+}
+type Ctx = State<Arc<Context>>;
+/// Dropping this handle disables the endpoint and invalidates live credentials.
+pub struct Bridge {
+    addr: SocketAddr,
+    ctx: Arc<Context>,
+    stop: Option<oneshot::Sender<()>>,
+}
+impl Bridge {
+    pub async fn bind(
+        addr: SocketAddr,
+        extension_id: &str,
+        backend: Arc<dyn Backend>,
+    ) -> io::Result<Self> {
+        if addr.ip() != Ipv4Addr::LOCALHOST
+            || extension_id.len() != 32
+            || !extension_id.bytes().all(|b| (b'a'..=b'p').contains(&b))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected 127.0.0.1 and a trusted Chrome extension ID",
+            ));
+        }
+        let listener = TcpListener::bind(addr).await?;
+        let addr = listener.local_addr()?;
+        let ctx = Arc::new(Context {
+            backend,
+            auth: Mutex::default(),
+            authority: if addr.port() == 80 {
+                addr.ip().to_string()
+            } else {
+                addr.to_string()
+            },
+            origin: format!("chrome-extension://{extension_id}"),
+            sockets: Arc::new(Semaphore::new(4)),
+        });
+        let router = Router::new()
+            .route("/pair", post(pair))
+            .route("/download", post(download))
+            .route("/downloads", get(current).post(current_post))
+            .route("/stop_download", post(stop))
+            .route("/retry", post(retry))
+            .route("/save_history", post(mark))
+            .route("/ticket", post(ticket))
+            .route("/events", get(events))
+            .route("/unpair", post(unpair))
+            .layer(DefaultBodyLimit::max(16 * 1024))
+            .layer(middleware::from_fn_with_state(ctx.clone(), guard))
+            .with_state(ctx.clone());
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        Ok(Self {
+            addr,
+            ctx,
+            stop: Some(tx),
+        })
+    }
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+    /// Call only after an explicit local operator action; display the code privately.
+    pub fn approve_pairing(&self) -> String {
+        self.ctx.auth().approve()
+    }
+    pub fn revoke(&self) {
+        self.ctx.auth().revoke()
+    }
+    /// Bind first. Failure leaves port, credentials, subscriptions and backend unchanged.
+    /// On success the same backend lives on; pair again at the displayed new endpoint.
+    pub async fn rebind(&mut self, addr: SocketAddr) -> io::Result<()> {
+        if self.addr == addr {
+            return Ok(());
+        }
+        let next = Self::bind(
+            addr,
+            self.ctx.origin.trim_start_matches("chrome-extension://"),
+            self.ctx.backend.clone(),
+        )
+        .await?;
+        *self = next;
+        Ok(())
+    }
+}
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        let mut a = self.ctx.auth();
+        a.retired = true;
+        a.revoke();
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+async fn guard(State(c): Ctx, r: Request, next: Next) -> Response {
+    let h = r.headers();
+    let ws = r.uri().path() == "/events";
+    // Chrome's privileged GET fetch can omit Origin. The MV3 worker uses POST
+    // /downloads for the same read so all routes can require the exact Origin.
+    let origin_ok = one(h, "origin") == Some(c.origin.as_str());
+    if r.uri().query().is_some()
+        || one(h, "host") != Some(&c.authority)
+        || !origin_ok
+        || (!ws && one(h, "x-ducktracker-client") != Some(&c.origin))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut res = next.run(r).await;
+    res.headers_mut()
+        .insert("cache-control", "no-store".parse().unwrap());
+    res
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pair {
+    code: String,
+}
+async fn pair(State(c): Ctx, Json(p): Json<Pair>) -> Http<Json<Value>> {
+    let token = c.auth().pair(&p.code).ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok(Json(json!({"token":token})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+async fn unpair(State(c): Ctx, h: HeaderMap, Json(_): Json<Empty>) -> Http<Json<Value>> {
+    c.authorized(&h)?.revoke();
+    Ok(Json(json!({"ok":true})))
+}
+async fn ticket(State(c): Ctx, h: HeaderMap, Json(_): Json<Empty>) -> Http<Json<Value>> {
+    let t = c.authorized(&h)?.issue_ticket();
+    Ok(Json(json!({"ticket":t})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Start {
+    url: String,
+    url_id: ContentId,
+}
+async fn download(State(c): Ctx, h: HeaderMap, Json(d): Json<Start>) -> Http<Json<Task>> {
+    let _guard = c.authorized(&h)?;
+    let d = Download::parse(&d.url, d.url_id).ok_or(StatusCode::BAD_REQUEST)?;
+    Ok(Json(c.backend.start(d)?))
+}
+async fn current(State(c): Ctx, h: HeaderMap) -> Http<Json<Vec<Task>>> {
+    let _guard = c.authorized(&h)?;
+    Ok(Json(c.backend.current()?))
+}
+async fn current_post(c: Ctx, h: HeaderMap, Json(_): Json<Empty>) -> Http<Json<Vec<Task>>> {
+    current(c, h).await
+}
+async fn stop(State(c): Ctx, h: HeaderMap, Json(at): Json<Attempt>) -> Http<Json<Task>> {
+    let _guard = c.authorized(&h)?;
+    Ok(Json(c.backend.stop(at)?))
+}
+async fn retry(State(c): Ctx, h: HeaderMap, Json(at): Json<Attempt>) -> Http<Json<Task>> {
+    let _guard = c.authorized(&h)?;
+    Ok(Json(c.backend.retry(at)?))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Mark {
+    url_id: ContentId,
+    marked: bool,
+}
+async fn mark(State(c): Ctx, h: HeaderMap, Json(m): Json<Mark>) -> Http<Json<Value>> {
+    let _guard = c.authorized(&h)?;
+    c.backend.mark(m.url_id, m.marked)?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn events(State(c): Ctx, h: HeaderMap, ws: WebSocketUpgrade) -> Http<Response> {
+    let p = one(&h, "sec-websocket-protocol").ok_or(StatusCode::UNAUTHORIZED)?;
+    let mut parts = p.split(',').map(str::trim);
+    if parts.next() != Some("ducktracker.v1") {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let ticket = parts
+        .next()
+        .and_then(|s| s.strip_prefix("ticket."))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if parts.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let permit = c
+        .sockets
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let epoch = c.auth().redeem(ticket).ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok(ws
+        .protocols(["ducktracker.v1"])
+        .max_frame_size(32768)
+        .max_message_size(32768)
+        .on_upgrade(move |s| async move {
+            let _permit = permit;
+            socket::run(s, c, epoch).await
+        }))
+}

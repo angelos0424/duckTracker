@@ -35,6 +35,7 @@ export class Observer {
       return;
     }
 
+    this.disconnect();
     this.scanForExistingElements(targetElement);
     this.setupObserver(targetElement);
   }
@@ -100,7 +101,6 @@ export class Observer {
 
       return els;
     } catch (e) {
-      console.error('Error extracting URL ID:', e, el);
     }
   }
 
@@ -121,7 +121,6 @@ export class Observer {
           return null;
       }
     } catch (e) {
-      console.error('Error extracting URL ID:', e, src);
       return null;
     }
   }
@@ -141,7 +140,6 @@ export class Observer {
     }
     // 2. 검색 페이지
     else if (url.includes('/results?')) {
-      console.log('검색페이지')
       node.querySelectorAll('ytd-video-renderer > div#dismissible > ytd-thumbnail > a#thumbnail, ytm-shorts-lockup-view-model-v2 > ytm-shorts-lockup-view-model > a, yt-lockup-view-model > div > a')
         .forEach(el => {
           if ((el as HTMLElement).dataset.trackerProcessed) return;
@@ -153,7 +151,6 @@ export class Observer {
     }
     // 3. 동영상 단일 페이지
     else if (url.includes('/watch?')) {
-      console.log('동영상 단일 페이지')
       switch (node.tagName) {
         case 'YTD-PAGE-MANAGER':
         case 'YTD-WATCH-FLEXY':
@@ -200,7 +197,6 @@ export class Observer {
     }
     // 4. 숏츠 단일 페이지
     else if (url.includes('/shorts/')) {
-      console.log('숏츠 단일 페이지')
       if (node.tagName !== 'YTD-REEL-VIDEO-RENDERER') return;
 
       const selector = 'ytd-player div.ytp-chrome-top > div.ytp-title > div.ytp-title-text > a';
@@ -253,7 +249,6 @@ export class Observer {
       }, 2000); // 5 seconds timeout
     } else if (url.startsWith('https://www.youtube.com/@')) {
       // 채널 들어옴.
-      console.log('채널 페이지', url);
       if (url.split('/')[4] === 'playlists') {
         if (node.tagName !== 'YT-LOCKUP-VIEW-MODEL') return;
         node.querySelectorAll('yt-lockup-view-model > div > a')
@@ -265,14 +260,12 @@ export class Observer {
             (el as HTMLElement).dataset.trackerProcessed = 'true';
           })
       } else if (url.split('/')[4] === 'videos') {
-        console.log('채널 -> 비디오', node)
         if (node.tagName !== 'YTD-RICH-ITEM-RENDERER') return;
 
         const selector = 'ytd-thumbnail > a#thumbnail';
 
         const findAndProcessChannelVideoTarget = (targetNode: Element) => {
           const target = targetNode.querySelector(selector) as HTMLAnchorElement;
-          console.log('find target', target)
           if (target) {
             const targetHref = target?.href;
             if (!targetHref) return false;
@@ -320,12 +313,10 @@ export class Observer {
 
         node.querySelectorAll('ytd-thumbnail > a#thumbnail')
           .forEach(el => {
-            console.log(el);
             if ((el as HTMLElement).dataset.trackerProcessed) return;
             const els: DownloadObject = { type: ElementTypes.VIDEO, from: FromType.CHANNEL, url: '', urlId: '' };
             this.getElementsInfo(el, els);
             this.onElementFound(el, els);
-            console.log(els);
             (el as HTMLElement).dataset.trackerProcessed = 'true';
           })
       } else if (url.split('/')[4] === 'shorts') {
@@ -343,7 +334,6 @@ export class Observer {
     }
     // 5. 재생목록 페이지
     else if (url.includes('/feed/playlists')) {
-      console.log('재생목록 페이지')
       node.querySelectorAll('ytd-rich-item-renderer > div#content > yt-lockup-view-model > div > a')
         .forEach(el => {
           if ((el as HTMLElement).dataset.trackerProcessed) return;

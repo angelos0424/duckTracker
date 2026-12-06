@@ -2,6 +2,7 @@
 import {createRoot} from 'react-dom/client';
 import {TrackToolbar} from '../component/TrackToolbar';
 import React from 'react';
+import { validId } from './bridgeProtocol';
 import {DownloadObject, ElementTypes, FromType} from "./Observer";
 
 export class ToolbarService {
@@ -21,8 +22,7 @@ export class ToolbarService {
 
   public static createToolbar(item: Element, els: DownloadObject): void {
     const isPlayList = els.type === ElementTypes.PLAYLIST; // element.closest('yt-lockup-view-model') !== null;
-    if (!els.urlId) {
-      console.log('No urlId found in element:', els);
+    if (!validId(els.urlId)) {
       return;
     }
 
@@ -104,11 +104,6 @@ export class ToolbarService {
     }
 
     if (!parent || parent.querySelector(`div.${this.TOOLBAR_CLASS}.${'url-'+els.urlId}`)) {
-      if (!parent) {
-        console.log('No parent found:', els);
-      } else {
-        console.log('Toolbar already exists:', parent);
-      }
       return;
     }
 
