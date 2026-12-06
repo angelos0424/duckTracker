@@ -111,10 +111,9 @@ impl Stage {
             let direct = stage.join(raw) == path;
             #[cfg(windows)]
             let direct = raw == Path::new(name)
-                || (raw.is_absolute()
-                && !raw.components().any(|c| c == std::path::Component::ParentDir)
-                // yt-dlp can report C:\... even though canonicalize returns \\?\C:\...
-                && raw.parent().and_then(|p| p.canonicalize().ok()).as_deref() == Some(stage));
+                || raw
+                    .parent()
+                    .is_some_and(|p| same_windows_directory(p, stage));
             if !direct || path.parent() != Some(stage) || !paths.insert(path.clone()) {
                 return Err(Failure::UnsafeOutput);
             }
@@ -181,6 +180,26 @@ impl Stage {
         Ok(out)
     }
 }
+/// Compare the reported parent lexically, without opening a reported drive/share
+/// or normalizing traversal. Accept the ordinary spelling of a verbatim stage path.
+#[cfg(windows)]
+fn same_windows_directory(a: &Path, b: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    fn prefix(c: Component<'_>) -> Option<Prefix<'_>> {
+        let Component::Prefix(p) = c else { return None };
+        Some(match p.kind() {
+            Prefix::VerbatimDisk(d) => Prefix::Disk(d),
+            Prefix::VerbatimUNC(s, d) => Prefix::UNC(s, d),
+            p => p,
+        })
+    }
+    if !a.is_absolute() || !b.is_absolute() {
+        return false;
+    }
+    let (mut a, mut b) = (a.components(), b.components());
+    a.next().and_then(prefix) == b.next().and_then(prefix) && a.eq(b)
+}
+
 #[derive(Default)]
 pub(crate) struct Protocol {
     pub title: Option<String>,

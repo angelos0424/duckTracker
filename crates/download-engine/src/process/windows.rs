@@ -3,7 +3,6 @@
 use super::{Error, Failure};
 use std::{
     ffi::OsStr,
-    fs::File,
     io::{self, PipeReader, Read},
     mem::{size_of, size_of_val},
     os::windows::{
@@ -194,7 +193,9 @@ impl Group {
         let cwd = wide(cmd.get_current_dir().expect("Stage sets cwd").as_os_str())?;
         let (out, wo) = io::pipe()?;
         let (err, we) = io::pipe()?;
-        let input = inheritable(&File::open("NUL")?)?;
+        let (stdin, no_input) = io::pipe()?;
+        drop(no_input); // An immediate EOF, independent of desktop/console handles.
+        let input = inheritable(&stdin)?;
         let out_write = inheritable(&wo)?;
         let err_write = inheritable(&we)?;
         let stdio = [
@@ -239,7 +240,7 @@ impl Group {
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
                 null(),
                 cwd.as_ptr(),
-                &si.StartupInfo,
+                (&raw const si).cast(), // points to the entire STARTUPINFOEXW
                 &mut pi,
             ))?;
             // No fallible parent-side setup after the child starts.

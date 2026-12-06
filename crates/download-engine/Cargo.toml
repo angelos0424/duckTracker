@@ -5,6 +5,12 @@ edition = "2024"
 rust-version = "1.89"
 publish = false
 
+# Self-hosted native test: the same test executable also plays yt-dlp and ffmpeg.
+# This is not a shipped binary or a runtime dependency.
+[[test]]
+name = "windows_worker"
+harness = false
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
