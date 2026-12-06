@@ -26,7 +26,6 @@ impl Run {
         let stage = Stage::prepare(s)?;
         let group = Group::spawn(stage.command(tool, src, s))?;
         // A dropped or faulted owner must not remove files from under a live helper.
-        #[cfg(windows)]
         let stage = stage.with_cleanup_disabled();
         Ok(Self {
             group,
@@ -44,7 +43,6 @@ impl Run {
     pub fn stop(&mut self) -> Result<(), Error> {
         if self.status.is_none() {
             self.status = Some(self.group.stop()?);
-            #[cfg(windows)]
             self.stage.enable_cleanup();
         }
         Ok(())
