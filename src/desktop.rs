@@ -26,6 +26,7 @@ struct Owner {
 pub struct Adapter {
     owner: Mutex<Owner>,
     tasks: broadcast::Sender<Task>,
+    removals: broadcast::Sender<wire::Removal>,
     changes: broadcast::Sender<Change>,
 }
 impl Adapter {
@@ -82,8 +83,16 @@ impl Adapter {
     }
     pub fn delete(&self, row: i64, id: &str) -> Result<bool> {
         let o = self.lock()?;
+        // Sample the clock under the same owner lock as delete and re-admission.
+        let through = o.history.attempt_clock()?;
         let changed = o.history.delete_finished(row, id)?;
         if changed {
+            if let Some(url_id) = ContentId::parse(id) {
+                let _ = self.removals.send(wire::Removal {
+                    url_id,
+                    through_attempt: through,
+                });
+            }
             let _ = self.changes.send(Change::Rows);
         }
         Ok(changed)
@@ -140,6 +149,11 @@ impl Backend for Adapter {
             .and_then(|o| o.history.current_tasks())
             .map_err(|_| wire::Failure::Unavailable)
     }
+    fn lookup(&self, id: &ContentId) -> wire::Result<wire::TaskState> {
+        self.lock()
+            .and_then(|o| o.history.task_state(id))
+            .map_err(|_| wire::Failure::Unavailable)
+    }
     fn mark(&self, id: ContentId, marked: bool) -> wire::Result<()> {
         self.marks(&[id], marked)
     }
@@ -157,6 +171,9 @@ impl Backend for Adapter {
     }
     fn subscribe(&self) -> broadcast::Receiver<Task> {
         self.tasks.subscribe()
+    }
+    fn subscribe_removed(&self) -> broadcast::Receiver<wire::Removal> {
+        self.removals.subscribe()
     }
 }
 pub struct Desktop {
@@ -201,6 +218,7 @@ impl Desktop {
                 history,
             }),
             tasks,
+            removals: broadcast::channel(256).0,
             changes,
         });
         let (tx, rx) = mpsc::channel();

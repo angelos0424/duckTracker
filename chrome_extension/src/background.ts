@@ -24,12 +24,22 @@ const client = new BridgeClient(
   merge,
   (t: Task, binding: string) =>
     broadcast('download_status', { task: t, binding }),
+  (urlId, throughAttempt, binding) =>
+    broadcast('download_removed', { urlId, throughAttempt, binding }),
+  (binding) => broadcast('refresh_tasks', { binding }),
 );
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'session' && changes.bridge) {
+    const binding = changes.bridge.newValue?.binding;
+    // Order the reset before the replacement socket's ready/refresh, and after
+    // any already-started delivery from the retired binding.
+    void client.ordered(() =>
+      broadcast('bridge_changed', {
+        binding: typeof binding === 'string' ? binding : null,
+      }),
+    );
     void client.reload();
     void setup();
-    void broadcast('bridge_changed');
   }
 });
 chrome.tabs.onUpdated.addListener((id, change, t) => {
@@ -85,17 +95,24 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     return true;
   }
   if (!sender.tab || sender.frameId !== 0 || !youtube(sender.url)) return;
-  const id = m.action === 'check' ? m.text : m.text?.urlId;
+  const id =
+    m.action === 'check' || m.action === 'task_state' ? m.text : m.text?.urlId;
   if (!validId(id)) return;
   void client
     .ordered(async () => {
-      if (m.action === 'check') {
+      if (m.action === 'check' || m.action === 'task_state') {
+        const badge =
+          m.action === 'check'
+            ? { success: (await getItem()).data.includes(id) }
+            : {};
         const binding = (await session())?.binding;
-        return {
-          success: (await getItem()).data.includes(id),
-          task: client.get(id, binding),
-          binding,
-        };
+        if (!binding) return badge;
+        try {
+          return { ...badge, binding, ...(await client.lookup(id, binding)) };
+        } catch {
+          // Disconnection isn't a deletion. The next ready refreshes visible IDs.
+          return badge;
+        }
       }
       if (m.action === 'save_history') {
         const marked = !(await getItem()).data.includes(id);
@@ -112,7 +129,8 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
         (m.action === 'stop_download' || m.action === 'retry') &&
         typeof m.text.binding === 'string' &&
         Number.isSafeInteger(m.text.attempt) &&
-        m.text.attempt > 0
+        m.text.attempt > 0 &&
+        !client.obsolete(id, m.text.attempt, m.text.binding)
       )
         t = await client.call(
           m.action,

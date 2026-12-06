@@ -55,6 +55,7 @@ fn reply(c: &Context, epoch: &watch::Receiver<u64>, text: &str) -> Option<Value>
 }
 pub(super) async fn run(mut s: WebSocket, c: Arc<Context>, mut epoch: watch::Receiver<u64>) {
     let mut changes = c.backend.subscribe();
+    let mut removals = c.backend.subscribe_removed();
     if epoch.has_changed().unwrap_or(true) || !send(&mut s, json!({"type":"ready"})).await {
         return;
     }
@@ -70,6 +71,7 @@ pub(super) async fn run(mut s: WebSocket, c: Arc<Context>, mut epoch: watch::Rec
                 },
                 Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue, _=>break},
             event=changes.recv()=>match event {Ok(t)=>json!({"type":"download-status","payload":t}),Err(_)=>break},
+            event=removals.recv()=>match event {Ok(at)=>json!({"type":"download-removed","payload":at}),Err(_)=>break},
         };
         if epoch.has_changed().unwrap_or(true) || !send(&mut s, value).await {
             break;
