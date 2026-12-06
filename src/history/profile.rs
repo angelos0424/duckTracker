@@ -1,4 +1,4 @@
-use super::{HistoryStore, Record, SELECT_RECORD};
+use super::{HistoryStore, RECORD_COLUMNS, Record};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{
     Connection, OpenFlags,
@@ -126,6 +126,10 @@ fn validate_schema(db: &Connection, private: bool) -> Result<i32> {
             expected.insert(name.clone(), definition(&name, ddl));
         }
     }
+    if private && actual.contains_key("engine_jobs") && actual.contains_key("import_resolutions") {
+        let name = "import_resolutions";
+        expected.insert(name.into(), definition(name, super::recovery::RESOLUTIONS));
+    }
     ensure!(
         actual == expected,
         "Unsupported history schema (tables, columns, constraints or indexes differ); nothing reset"
@@ -215,7 +219,7 @@ fn initialize(profile: &Path, source: Option<&Path>) -> Result<()> {
             let check: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
             ensure!(check == "ok", "SQLite integrity check failed: {check}");
             // Reject unreadable records before publishing, not on a later page.
-            let mut stmt = tx.prepare(SELECT_RECORD)?;
+            let mut stmt = tx.prepare(&format!("SELECT {RECORD_COLUMNS} FROM downloads"))?;
             for record in stmt.query_map([], Record::read)? {
                 record?;
             }

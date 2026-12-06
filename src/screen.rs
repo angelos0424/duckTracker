@@ -1,4 +1,5 @@
 mod native;
+mod recovery;
 mod settings;
 use desktop_shell::{opening, tools};
 use ducktracker::preferences::{Language, Preferences};
@@ -56,6 +57,12 @@ pub(crate) enum Message {
     RequestDelete(i64),
     CancelDelete,
     ConfirmDelete,
+    AskResolve(i64, String, Status),
+    KeepImport,
+    ConfirmResolve,
+    RepairTemplate,
+    AskRepair,
+    ConfirmRepair,
     Input(String),
     Paste,
     Submit,
@@ -88,6 +95,11 @@ pub(crate) struct App {
     confirmation: Option<(i64, String)>,
     error: Option<String>,
     host: Option<Arc<Mutex<Desktop>>>,
+    repair: Option<Box<ducktracker::history::SettingsRepair>>,
+    repair_saved: bool,
+    repair_prompt: bool,
+    resolve_prompt: Option<(i64, String, Status)>,
+    archived: Option<Record>,
     adapter: Option<Arc<Adapter>>,
     changes: Option<broadcast::Receiver<Change>>,
     url: String,
@@ -123,7 +135,7 @@ impl App {
         let mut app = Self::new(profile);
         let runtime = native.as_ref().map(|n| n.runtime.clone());
         app.native = native;
-        match Desktop::open_with_notices(
+        match Desktop::prepare(
             &app.profile,
             &trusted_tool(),
             default_settings(&app.profile),
@@ -137,7 +149,21 @@ impl App {
                 }
             },
         ) {
-            Ok(d) => {
+            Ok(ducktracker::desktop::Startup::Repair(repair)) => {
+                app.draft = repair.original().clone();
+                app.concurrency = app.draft.concurrency.to_string();
+                app.repair = Some(repair);
+                app.tab = Tab::Settings;
+                app.reload();
+                if let Some(store) = &app.store
+                    && let Ok(p) = store.desktop_preferences()
+                {
+                    app.prefs = p;
+                    app.saved = p;
+                }
+                (app, iced::Task::none())
+            }
+            Ok(ducktracker::desktop::Startup::Ready(d)) => {
                 let a = d.adapter();
                 match a
                     .settings()
@@ -190,6 +216,11 @@ impl App {
             extension: String::new(),
             effective: None,
             host: None,
+            repair: None,
+            repair_saved: false,
+            repair_prompt: false,
+            resolve_prompt: None,
+            archived: None,
             adapter: None,
             changes: None,
             url: String::new(),
@@ -221,13 +252,16 @@ impl App {
             if self.store.is_none() {
                 self.store = Some(HistoryStore::open(&self.profile)?);
             }
-            self.store.as_mut().unwrap().page(self.query)
+            self.store.as_mut().unwrap().desktop_page(self.query)
         })();
         match result {
             Ok(page) => {
                 self.query.index = page.index;
                 self.page = Some(page);
                 self.error = None;
+                self.archived = self
+                    .detail
+                    .and_then(|id| self.store.as_ref()?.original_import(id).ok().flatten());
                 self.selected = self
                     .detail
                     .and_then(|id| self.page.as_ref()?.rows.iter().find(|r| r.id == id))
@@ -352,6 +386,7 @@ impl App {
             }
             Message::DismissSave => {
                 self.save_prompt = None;
+                self.repair_prompt = false;
             }
             Message::Defaults => {
                 if self.save_prompt != Some(true) {
@@ -467,7 +502,7 @@ impl App {
             }
             Message::Settings => {
                 self.update(Message::Settings);
-                if self.versions.is_none() {
+                if self.repair.is_none() && self.versions.is_none() {
                     return self.dispatch(Message::Versions(false));
                 }
             }
@@ -477,6 +512,71 @@ impl App {
     }
     pub fn update(&mut self, message: Message) {
         match message {
+            Message::AskResolve(id, key, status) => {
+                if self.adapter.is_some()
+                    && self.detail == Some(id)
+                    && self.page.as_ref().is_some_and(|p| {
+                        p.rows.iter().any(|r| {
+                            r.id == id && r.url_id == key && r.status == status && r.interrupted
+                        })
+                    })
+                {
+                    self.resolve_prompt = Some((id, key, status));
+                }
+                return;
+            }
+            Message::KeepImport => {
+                self.resolve_prompt = None;
+                return;
+            }
+            Message::ConfirmResolve => {
+                if let (Some((id, key, status)), Some(a)) =
+                    (self.resolve_prompt.take(), &self.adapter)
+                {
+                    self.notice = match a.resolve_import(id, &key, status) {
+                        Ok(()) => self
+                            .tr(
+                                "Marked cancelled. No download started.",
+                                "취소로 표시했습니다. 다운로드는 시작하지 않았습니다.",
+                            )
+                            .into(),
+                        Err(e) => format!("{}: {e}", self.tr("Not resolved", "처리되지 않음")),
+                    };
+                    self.reload();
+                }
+                return;
+            }
+            Message::AskRepair => {
+                self.repair_prompt =
+                    self.repair.is_some() && !self.repair_saved && self.repair_draft().is_ok();
+                return;
+            }
+            Message::RepairTemplate => {
+                if self.repair.is_some() && !self.repair_saved {
+                    self.draft.template = default_settings(&self.profile).template;
+                }
+                return;
+            }
+            Message::ConfirmRepair => {
+                if std::mem::take(&mut self.repair_prompt) && !self.repair_saved {
+                    let result = self.repair_draft().and_then(|s| {
+                        self.repair
+                            .as_mut()
+                            .ok_or_else(|| anyhow::anyhow!("No repair session"))?
+                            .save(&s)
+                    });
+                    match result {
+                        Ok(()) => {
+                            self.repair_saved = true;
+                            self.notice.clear();
+                        }
+                        Err(e) => {
+                            self.notice = format!("{}: {e}", self.tr("Not saved", "저장 실패"))
+                        }
+                    }
+                }
+                return;
+            }
             Message::Input(v) => {
                 self.input_generation += 1;
                 self.url = v;
@@ -639,10 +739,12 @@ impl App {
                 self.url.clear();
                 self.input_generation += 1;
                 self.confirmation = None;
+                self.resolve_prompt = None;
                 return;
             }
             Message::Downloads => {
                 self.tab = Tab::Downloads;
+                self.repair_prompt = false;
                 self.save_prompt = None;
                 self.pairing = None;
             }
@@ -662,6 +764,11 @@ impl App {
             Message::Previous => self.query.index = self.query.index.saturating_sub(1),
             Message::Next => self.query.index = self.query.index.saturating_add(1),
             Message::Details(id) => {
+                self.resolve_prompt = None;
+                self.archived = self
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.original_import(id).ok().flatten());
                 self.detail = if self.detail == Some(id) {
                     None
                 } else {
@@ -709,6 +816,7 @@ impl App {
             }
         }
         self.confirmation = None;
+        self.resolve_prompt = None;
         self.detail = None;
         self.reload();
     }
@@ -761,8 +869,26 @@ impl App {
         if self.tab == Tab::Settings {
             return screen
                 .push(text(self.tr("Settings", "설정")).size(26))
-                .push(self.settings_panel())
+                .push(if let Some(repair) = &self.repair {
+                    self.repair_panel(repair)
+                } else {
+                    self.settings_panel()
+                })
                 .into();
+        }
+        if self.repair.is_some() {
+            let label = if self.repair_saved {
+                self.tr(
+                    "Repair saved. Quit and reopen to resume services.",
+                    "복구 설정을 저장했습니다. 앱을 다시 열면 서비스가 시작됩니다.",
+                )
+            } else {
+                self.tr(
+                    "Downloads paused. Open Settings to repair this profile.",
+                    "다운로드가 중지되었습니다. 설정에서 이 프로필을 복구하세요.",
+                )
+            };
+            screen = screen.push(text(label));
         }
         let valid = Source::parse(self.url.trim()).ok();
         if self.input_open {
@@ -823,6 +949,18 @@ impl App {
                 Some(status),
             ));
         }
+        if page.counts.contains_key(&Status::Interrupted)
+            || self.query.status == Some(Status::Interrupted)
+        {
+            filters = filters.push(chip(
+                format!(
+                    "{}  {}",
+                    self.tr("Interrupted", "중단됨"),
+                    page.counts.get(&Status::Interrupted).unwrap_or(&0)
+                ),
+                Some(Status::Interrupted),
+            ));
+        }
         screen = screen.push(filters.wrap());
         let controls = row![
             text("Sort"),
@@ -854,6 +992,9 @@ impl App {
         };
         screen = screen
             .push(scrollable(list.padding(iced::Padding::ZERO.right(14)).width(Fill)).height(Fill));
+        if let Some((id, key, _)) = &self.resolve_prompt {
+            screen=screen.push(column![text(format!("#{id} ({key}) · {}",self.tr("Mark this import cancelled? It will not stop or start any process. The original details are kept.","가져온 기록을 취소로 표시할까요? 프로세스를 중지하거나 시작하지 않으며 원래 세부 정보는 보존됩니다."))),row![button(self.tr("Keep interrupted","그대로 두기")).on_press(Message::KeepImport),button(self.tr("Mark cancelled","취소로 표시")).on_press(Message::ConfirmResolve)].spacing(8)].spacing(6));
+        }
         if let Some((id, key)) = &self.confirmation {
             screen = screen.push(
                 container(
@@ -916,7 +1057,11 @@ impl App {
             row![
                 summary,
                 column![
-                    text(r.status.to_string()),
+                    text(if r.interrupted {
+                        self.tr("Interrupted", "중단됨").into()
+                    } else {
+                        r.status.to_string()
+                    }),
                     text(if r.status == Status::Check {
                         "No download".into()
                     } else {
@@ -926,7 +1071,7 @@ impl App {
                     .size(14)
                 ]
                 .width(126),
-                button("Details").on_press(Message::Details(r.id))
+                button(self.tr("Details", "세부 정보")).on_press(Message::Details(r.id))
             ]
             .spacing(10)
             .align_y(Alignment::Center)
@@ -944,6 +1089,27 @@ impl App {
             if let Some(reason) = &r.error_message {
                 details = details.push(text(format!("Error: {reason}")));
             }
+            if r.interrupted {
+                details = details.push(text(format!(
+                    "{}: {}. {}",
+                    self.tr("Imported status", "가져온 상태"),
+                    r.status.key(),
+                    self.tr(
+                        "No worker is owned by this app. Resolve the record before retrying.",
+                        "이 앱이 소유한 작업이 없습니다. 다시 시도하려면 먼저 기록을 정리하세요."
+                    )
+                )));
+            }
+            if let Some(old) = self.archived.as_ref().filter(|old| old.id == r.id) {
+                details = details.push(text(format!(
+                    "{}: {} · {} · {}% · {}",
+                    self.tr("Original import", "가져온 원래 기록"),
+                    old.status.key(),
+                    old.title.as_deref().unwrap_or("—"),
+                    old.progress.map_or_else(|| "—".into(), |n| n.to_string()),
+                    old.start_time
+                )));
+            }
             if self.adapter.is_some() {
                 let mut actions =
                     row![button("Open URL").on_press(Message::Open(r.id, false))].spacing(8);
@@ -951,7 +1117,12 @@ impl App {
                     actions =
                         actions.push(button("Open media").on_press(Message::Open(r.id, true)));
                 }
-                if let Some(t) = self
+                if r.interrupted {
+                    actions = actions.push(
+                        button(self.tr("Resolve import…", "가져온 기록 정리…"))
+                            .on_press(Message::AskResolve(r.id, r.url_id.clone(), r.status)),
+                    );
+                } else if let Some(t) = self
                     .selected
                     .as_ref()
                     .filter(|t| t.url_id.as_str() == r.url_id)
@@ -964,8 +1135,10 @@ impl App {
                         actions =
                             actions.push(button("Cancel download").on_press(Message::Stop(at)));
                     } else if matches!(r.status, Status::Failed | Status::Cancelled) {
-                        actions =
-                            actions.push(button("Retry download").on_press(Message::Retry(at)));
+                        actions = actions.push(
+                            button(self.tr("Retry download", "다운로드 다시 시도"))
+                                .on_press(Message::Retry(at)),
+                        );
                     }
                 }
                 details = details.push(actions);
