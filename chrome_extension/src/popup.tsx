@@ -1,5 +1,5 @@
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import useHistoryStore from "./store/index";
 
@@ -10,38 +10,18 @@ const Popup = () => {
     history,
     isLoading,
     loadHistory,
-    clearHistory,
-    restoreHistory,
   } = useHistoryStore();
   const modalRef = useRef<HTMLDialogElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [apiUrl, setApiUrl] = useState('http://localhost:8080');
-
-  useEffect(() => {
-    loadHistory();
-    chrome.storage.sync.get(['apiUrl'], (result) => {
-      if (result.apiUrl) {
-        setApiUrl(result.apiUrl);
-      }
-    });
-  }, [loadHistory]);
-
-  const handleApiUrlChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    setApiUrl(event.target.value);
-  };
-
-  const saveApiUrl = () => {
-    chrome.storage.sync.set({ apiUrl: apiUrl }, () => {
-      alert('API URL saved!');
-    });
-  };
+  useEffect(() => { void loadHistory() }, [loadHistory]);
 
   const clickDeleteButton = () => {
     modalRef.current?.showModal();
   };
 
-  const deleteAllHistory = () => {
-    clearHistory();
+  const deleteAllHistory = async () => {
+    if (!(await chrome.runtime.sendMessage({action:'clear_history'}))?.ok) return;
+    await loadHistory();
     modalRef.current?.close();
   };
 
@@ -73,10 +53,11 @@ const Popup = () => {
 
     const reader = new FileReader();
 
-    reader.onload = (e) => {
+    reader.onload = async (e) => {
       const text = e.target?.result as string;
       const textList = text.split(", ");
-      restoreHistory(textList);
+      if ((await chrome.runtime.sendMessage({action:'restore_history',text:textList.filter(Boolean)}))?.ok) await loadHistory();
+      else alert('Invalid ID backup');
     };
 
     reader.readAsText(file);
@@ -86,12 +67,7 @@ const Popup = () => {
     <div className="popup-container">
       <h1>트래커 테스트</h1>
 
-      <div className="api-url-container">
-        <label htmlFor="api-url">API URL:</label>
-        <input type="text" id="api-url" value={apiUrl} onChange={handleApiUrlChange} />
-        <button onClick={saveApiUrl}>Save</button>
-      </div>
-
+      <button onClick={()=>chrome.runtime.openOptionsPage()}>Desktop pairing settings</button>
       <button onClick={() => chrome.runtime.sendMessage({ action: "toggle_toolbar_visibility" })}>
         Toggle Toolbar (툴바 show/hidden)
       </button>

@@ -11,6 +11,6 @@ module.exports = {
     ],
   },
   moduleNameMapper: {
-    '\.(css|less|scss|sass)$': 'identity-obj-proxy',
+    '\.(css|less|scss|sass)$': '<rootDir>/test/styleMock.js',
   },
 };
