@@ -1,193 +1,134 @@
+import { BridgeClient } from './services/BridgeClient';
+import { session } from './services/ApiService';
+import { Task, validId } from './services/bridgeProtocol';
+import { getItem, setItems, deleteItem } from './storage';
 
-import { apiService } from './services/ApiService';
-import useHistoryStore from './store/index';
-import { ServerMessageStatus } from './types';
-
-type ServerMessage = {
-  status: ServerMessageStatus;
-  url: string;
-  urlId: string;
-  error?: string;
-  percent?: number;
-  title: string;
+const origin = `chrome-extension://${chrome.runtime.id}`;
+const youtube = (url?: string) =>
+  !!url && url.startsWith('https://www.youtube.com/');
+async function broadcast(action: string, text?: unknown) {
+  const tabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });
+  await Promise.all(
+    tabs
+      .filter((t) => t.id !== undefined)
+      .map((t) =>
+        chrome.tabs.sendMessage(t.id!, { action, text }).catch(() => {}),
+      ),
+  );
 }
-
-const downloadInitiatorTabs = new Map<string, number>();
-
-const sendMsg = (tabId: number, action: string, text: any) => {
-  chrome.tabs.get(tabId, (tab) => {
-    if (chrome.runtime.lastError) {
-      // Tab does not exist, it was likely closed.
-      console.log(`Tab ${tabId} not found, removing from download tracking.`);
-      for (const [urlId, id] of downloadInitiatorTabs.entries()) {
-        if (id === tabId) {
-          downloadInitiatorTabs.delete(urlId);
-        }
-      }
-      return;
-    }
-
-    // Tab exists, try sending a message.
-    chrome.tabs.sendMessage(tabId, { action, text }).catch(error => {
-      if (error.message.includes('Receiving end does not exist')) {
-        // Content script might not be injected yet or tab is not a youtube page.
-        // This is not a critical error.
-      } else {
-        console.error(`Failed to send message to tab ${tabId}:`, error);
-      }
-    });
-  });
+const merge = async (ids: string[]) => {
+  if (!(await setItems(ids)).success) throw Error('Local history unavailable');
 };
+const client = new BridgeClient(
+  async () => (await getItem()).data,
+  merge,
+  (t: Task, binding: string) =>
+    broadcast('download_status', { task: t, binding }),
+);
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'session' && changes.bridge) {
+    void client.reload();
+    void setup();
+    void broadcast('bridge_changed');
+  }
+});
+chrome.tabs.onUpdated.addListener((id, change, t) => {
+  if (change.status === 'complete' && youtube(t.url))
+    void chrome.tabs
+      .sendMessage(id, { action: 'url_changed', text: { url: t.url } })
+      .catch(() => {});
+});
+// MV3 may suspend and discard timers. Startup always reloads session credentials;
+// the alarm wakes a suspended worker without resetting a healthy socket.
+chrome.alarms.onAlarm.addListener(() => {});
+async function setup() {
+  if (await session())
+    await chrome.alarms.create('bridge-wake', { periodInMinutes: 1 });
+  else await chrome.alarms.clear('bridge-wake');
+}
+void setup();
+void client.reload();
 
-const sendMsgToAllYouTubeTabs = (action: string, data: any) => {
-  chrome.tabs.query({ url: "*://*.youtube.com/*" }, (tabs) => {
-    tabs.forEach(tab => {
-      if (tab.id) {
-        sendMsg(tab.id, action, data);
-      }
-    });
-  });
-};
-
-const checkDownloads = async () => {
-  const downloads = await apiService.get('downloads');
-  for (const download of downloads) {
-    const data: ServerMessage = download;
-    const tabId = downloadInitiatorTabs.get(data.urlId);
-
-    useHistoryStore.getState().setSessionItem(data.urlId, data.title, data.status, data.percent, data.error);
-
-    const isDownloadFinished = data.status === 'completed' || data.status === 'error' || data.status === 'stop';
-
-    if (isDownloadFinished) {
-      downloadInitiatorTabs.delete(data.urlId);
-    }
-
-    if (tabId) {
-      if (data.status === 'completed') {
-        useHistoryStore.getState().addToHistory(data.urlId, data.title).then(() => {
-          console.log('completed', data);
-          sendMsg(tabId, 'download_status', data);
+chrome.runtime.onMessage.addListener((m, sender, reply) => {
+  if (sender.id !== chrome.runtime.id || !m || typeof m.action !== 'string')
+    return;
+  const popup = sender.url === origin + '/popup.html';
+  if (
+    popup &&
+    (m.action === 'toggle_toolbar_visibility' ||
+      m.action === 'recreate_toolbars')
+  ) {
+    void broadcast(
+      m.action === 'recreate_toolbars' ? 'remove_toolbar' : m.action,
+    ).then(
+      () => reply({ ok: true }),
+      () => reply({ ok: false }),
+    );
+    return true;
+  }
+  if (
+    popup &&
+    (m.action === 'clear_history' || m.action === 'restore_history')
+  ) {
+    void client
+      .ordered(async () => {
+        const data = m.action === 'clear_history' ? [] : m.text;
+        if (!Array.isArray(data) || !data.every(validId)) throw Error();
+        await chrome.storage.local.set({
+          history: { data: [...new Set(data)] },
         });
-      } else {
-        sendMsg(tabId, 'download_status', data);
-      }
-    } else {
-      if (isDownloadFinished) return; // Don't broadcast finished messages to all tabs
-      // If we don't know which tab started it (e.g. after a service worker restart),
-      // send to all YouTube tabs.
-      console.warn(`No specific tab found for urlId: ${data.urlId}. Broadcasting to all YouTube tabs.`);
-      sendMsgToAllYouTubeTabs('download_status', data);
-    }
+      })
+      .then(
+        () => reply({ ok: true }),
+        () => reply({ ok: false }),
+      );
+    return true;
   }
-}
-
-let lastUrl = '';
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  try {
-    if (changeInfo.status === 'complete') {
-      if ((tab.url && lastUrl !== tab.url) || tab.url === 'https://www.youtube.com/') {
-        lastUrl = tab.url;
-        sendMsg(tabId, 'url_changed', { url : tab.url, changeInfo });
+  if (!sender.tab || sender.frameId !== 0 || !youtube(sender.url)) return;
+  const id = m.action === 'check' ? m.text : m.text?.urlId;
+  if (!validId(id)) return;
+  void client
+    .ordered(async () => {
+      if (m.action === 'check') {
+        const binding = (await session())?.binding;
+        return {
+          success: (await getItem()).data.includes(id),
+          task: client.get(id, binding),
+          binding,
+        };
       }
-    }
-  } catch (error) {
-    if (tabId) {
-      sendMsg(tabId, 'error', error);
-    }
-  }
-});
-
-// Listen for messages from the content script
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  const tabId = sender.tab?.id; // popup.tsx에서 보낸 경우, 없다.
-  const { addToHistory, clearHistory, removeFromHistory, checkHistory } = useHistoryStore.getState();
-
-  if (message.action === 'check') {
-    // This should be handled by the store now
-    checkHistory(message.text).then(res => sendResponse({success: res}))
-    return true;
-
-  } else if (message.action === 'save_history') {
-    const { url, urlId } = message.text;
-    // Todo save title?
-    addToHistory(urlId, '').then((res) => {
-      if (res) {
-        apiService.post('save_history', message.text);
+      if (m.action === 'save_history') {
+        const marked = !(await getItem()).data.includes(id);
+        if (await session())
+          await client.call('save_history', { urlId: id, marked });
+        if (marked) await merge([id]);
+        else if (!(await deleteItem(id))) throw Error();
+        return { success: marked };
       }
-      sendResponse({success: res})
-    });
-    return true;
-  } else if (message.action === 'remove') {
-    removeFromHistory(message.text).then(() => sendResponse({ success: true }));
-    return true;
-  } else if (message.action === 'attach-button') {
-    if (tabId) sendMsg(tabId, message.action, message.text);
-  } else if (message.action === 'deleteAllHistory') {
-    clearHistory().then(() => sendResponse(true));
-    return true;
-  } else if (message.action === 'log') {
-    if (tabId) sendMsg(tabId, message.action, message.text);
-  } else if (message.action === 'download') {
-    if (tabId && message.text.urlId) {
-      downloadInitiatorTabs.set(message.text.urlId, tabId);
-      apiService.post('download', message.text).then(res => {
-        sendMsg(tabId, 'download_status', res.data);
-      });
-    } else {
-      console.error('Download request received without tabId or urlId', message);
-    }
-    return true;
-  } else if (message.action === 'stop_download') {
-    apiService.post('stop_download', message.text);
-    return true;
-  } else if (message.action === 'toggle_toolbar_visibility') {
-    sendMsgToAllYouTubeTabs(message.action, message.text);
-  } else if (message.action === 'recreate_toolbars') {
-    sendMsgToAllYouTubeTabs('remove_toolbar', {});
-  }
-});
-
-function connectWebSocket() {
-  const ws = new WebSocket('ws://localhost:8080');
-
-  ws.onopen = () => {
-    console.log('WebSocket connected');
-    useHistoryStore.getState().getHistory().then(res => {
-      console.log('[sync-history] send data to server : ', res);
-      ws.send(JSON.stringify({ type: 'sync-history', data: res }));
+      let t;
+      if (m.action === 'download')
+        t = await client.call('download', { urlId: id, url: m.text.url });
+      else if (
+        (m.action === 'stop_download' || m.action === 'retry') &&
+        typeof m.text.binding === 'string' &&
+        Number.isSafeInteger(m.text.attempt) &&
+        m.text.attempt > 0
+      )
+        t = await client.call(
+          m.action,
+          { urlId: id, attempt: m.text.attempt },
+          m.text.binding,
+        );
+      else throw Error();
+      if (t.result?.urlId !== id) throw Error();
+      await client.accept(t.result, t.binding);
+      return { ok: true, task: client.get(id, t.binding), binding: t.binding };
     })
-  };
-
-  ws.onmessage = (event) => {
-    try {
-      const message = JSON.parse(event.data);
-
-      console.log('Received message:', message);
-
-
-      if (message.type === 'download-finished') {
-        console.log('Download finished:', message.payload);
-        // You can add logic here to update the UI or notify the user
-      } else if (message.type === 'sync-history') {
-        const missingHistories = message.data;
-        console.log('Syncing missing histories:', missingHistories);
-        useHistoryStore.getState().syncHistoryFromServer(missingHistories)
-      }
-    } catch (error) {
-      console.error('Error parsing WebSocket message:', error);
-    }
-  };
-
-  ws.onclose = () => {
-    console.log('WebSocket disconnected, attempting to reconnect...');
-    setTimeout(connectWebSocket, 5000); // Reconnect after 5 seconds
-  };
-
-  ws.onerror = (error) => {
-    console.error('WebSocket error:', error);
-    ws.close();
-  };
-}
-
-connectWebSocket();
+    .then(reply, () =>
+      reply({
+        ok: false,
+        error: 'Desktop request failed. Check pairing and task state.',
+      }),
+    );
+  return true;
+});

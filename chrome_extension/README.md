@@ -1,73 +1,7 @@
-# Chrome Extension TypeScript Starter
+# duckTracker Chrome extension
 
-![build](https://github.com/chibat/chrome-extension-typescript-starter/workflows/build/badge.svg)
+Build with `npm ci && npm run build`, then load `dist/` as an unpacked MV3 extension in a disposable Chrome profile. Run the extension tests with `npm test -- --runInBand`.
 
-Chrome Extension, TypeScript and Visual Studio Code
+Open **Desktop pairing settings** from the popup. Configure the ID shown there on the desktop, approve pairing on the desktop, and enter its `http://127.0.0.1:PORT` and one-time code. HTTP requests and WebSocket events use that same endpoint. No desktop requests or history sync are made before pairing. **Disconnect** revokes access; if the desktop is unavailable, revoke there as well. Local check marks and text backup/restore remain separate from download success.
 
-## Prerequisites
-
-* [node + npm](https://nodejs.org/) (Current Version)
-
-## Option
-
-* [Visual Studio Code](https://code.visualstudio.com/)
-
-## Includes the following
-
-* TypeScript
-* Webpack
-* React
-* Jest
-* Example Code
-    * Chrome Storage
-    * Options Version 2
-    * content script
-    * count up badge number
-    * background
-
-## Project Structure
-
-* src/typescript: TypeScript source files
-* src/assets: static files
-* dist: Chrome Extension directory
-* dist/js: Generated JavaScript files
-
-## Setup
-
-```
-npm install
-```
-
-## Import as Visual Studio Code project
-
-...
-
-## Build
-
-```
-npm run build
-```
-
-## Build in watch mode
-
-### terminal
-
-```
-npm run watch
-```
-
-### Visual Studio Code
-
-Run watch mode.
-
-type `Ctrl + Shift + B`
-
-## Load extension to chrome
-
-Load `dist` directory
-
-## Test
-`npx jest` or `npm run test`
-
-## Todo
-1. Popup.tsx
+See `../crates/extension-bridge/README.md` for the host API, synthetic desktop example, protocol and real-browser smoke test. The older anonymous Electron endpoint is intentionally unsupported.

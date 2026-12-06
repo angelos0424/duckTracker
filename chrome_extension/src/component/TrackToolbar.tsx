@@ -11,11 +11,12 @@ interface TrackToolbarProps {
 }
 
 export const TrackToolbar: React.FC<TrackToolbarProps> = ({ els, isPlayList }) => {
-  const { saved, isDownloading, saveHistory, download, percent } = useHistoryService(els, isPlayList);
+  const { saved, isDownloading, saveHistory, download, percent, notice } = useHistoryService(els, isPlayList);
 
   const className = `video-toolbar`
   return (
     <div className={className}>
+      <span role="status">{notice}</span>
       <div className="progress-bar-container">
         <div className="progress-bar" style={{ width: `${percent}%` }}></div>
       </div>

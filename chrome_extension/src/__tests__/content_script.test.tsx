@@ -1,6 +1,6 @@
 
 jest.mock('../services/Observer');
-jest.mock('../services/ToolbarService');
+jest.mock('../services/ToolbarService', () => ({ToolbarService:{createToolbar:jest.fn(),removeAllToolbars:jest.fn().mockResolvedValue(undefined)}}));
 
 describe('ContentScript', () => {
   let Observer: jest.Mock;
@@ -38,8 +38,9 @@ describe('ContentScript', () => {
     expect(mockObserverInstance.init).toHaveBeenCalledTimes(1);
   });
 
-  test('should call removeAllToolbars and re-initialize observer on url_changed message', () => {
+  test('should call removeAllToolbars and re-initialize observer on url_changed message', async () => {
     onMessageListener({ action: 'url_changed', text: 'some_url' }, {} as chrome.runtime.MessageSender, jest.fn());
+    await Promise.resolve();
     expect(ToolbarService.removeAllToolbars).toHaveBeenCalledTimes(1);
     expect(mockObserverInstance.init).toHaveBeenCalledTimes(2);
   });
