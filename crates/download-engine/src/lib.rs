@@ -4,9 +4,9 @@ mod store;
 pub use model::*;
 pub use store::*;
 mod download;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod process;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod process {
     use super::*;
     pub(crate) struct Run {
@@ -20,7 +20,7 @@ mod process {
         pub fn start(_: &Path, _: &Settings, _: &Source) -> Result<Self, Failure> {
             Err(Failure::Spawn(None))
         }
-        pub fn id(&self) -> i32 {
+        pub fn receipt(&self) -> Option<i32> {
             unreachable!()
         }
         pub fn stop(&mut self) -> Result<(), Error> {
@@ -73,13 +73,23 @@ impl<S: Store> Engine<S> {
         defaults: Settings,
         notify: impl FnMut(Event) + Send + 'static,
     ) -> Result<Self, Error> {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        if !cfg!(any(windows, target_os = "linux", target_os = "macos")) {
             return Err(Error::Unsupported);
         }
         let tool = tool.as_ref();
         if !tool.is_absolute() {
             return Err(Error::Settings(
                 "executable must be an absolute trusted path",
+            ));
+        }
+        #[cfg(windows)]
+        if !tool
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            return Err(Error::Settings(
+                "expected a trusted native .exe (not a script)",
             ));
         }
         let settings = match store.load_settings()? {
@@ -389,7 +399,7 @@ impl<S: Store> Engine<S> {
         match Run::start(&self.tool, &self.settings, &j.source) {
             Ok(run) => {
                 j.status = Status::Downloading;
-                j.process_group = Some(run.id());
+                j.process_group = run.receipt();
                 self.runs.insert(row, (j.attempt, run));
                 self.save(j)
             }

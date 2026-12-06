@@ -249,7 +249,8 @@ pub struct Job {
     pub failure: Option<Failure>,
     pub started_ms: Option<u64>,
     pub ended_ms: Option<u64>,
-    /// Private execution receipt. Store adapters must round-trip the entire record.
+    /// Unix process group, observation-only on recovery; None for Windows jobs
+    /// (handle ownership cannot be persisted). Store adapters must round-trip it.
     pub process_group: Option<i32>,
 }
 impl Job {

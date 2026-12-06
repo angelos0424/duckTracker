@@ -32,6 +32,15 @@ impl Stage {
             .map_err(|_| Failure::Destination)?;
         Ok(Self { dir, root })
     }
+    #[cfg(windows)]
+    pub fn with_cleanup_disabled(mut self) -> Self {
+        self.dir.disable_cleanup(true);
+        self
+    }
+    #[cfg(windows)]
+    pub fn enable_cleanup(&mut self) {
+        self.dir.disable_cleanup(false);
+    }
     pub fn command(&self, tool: &Path, src: &Source, s: &Settings) -> Command {
         let mut cmd = Command::new(tool);
         // Use cwd as -P rather than interpolating the selected folder into a template.
@@ -95,14 +104,26 @@ impl Stage {
                 return Err(Failure::Protocol);
             }
             let stage = self.dir.path();
-            let reported = stage.join(raw);
-            let name = reported.file_name().ok_or(Failure::UnsafeOutput)?;
+            let name = raw.file_name().ok_or(Failure::UnsafeOutput)?;
             let path = stage.join(name);
             // A direct member only. No parent traversal, subfolders, links or temporary streams.
-            if reported != path || path.parent() != Some(stage) || !paths.insert(path.clone()) {
+            #[cfg(not(windows))]
+            let direct = stage.join(raw) == path;
+            #[cfg(windows)]
+            let direct = raw == Path::new(name)
+                || raw
+                    .parent()
+                    .is_some_and(|p| same_windows_directory(p, stage));
+            if !direct || path.parent() != Some(stage) || !paths.insert(path.clone()) {
                 return Err(Failure::UnsafeOutput);
             }
             let file_name = name.to_str().ok_or(Failure::UnsafeOutput)?;
+            #[cfg(windows)]
+            if file_name.contains([':', '*', '?', '"', '<', '>', '|'])
+                || file_name.ends_with(['.', ' '])
+            {
+                return Err(Failure::UnsafeOutput);
+            }
             let lower = file_name.to_ascii_lowercase();
             let (stem, ext) = lower.rsplit_once('.').ok_or(Failure::UnsafeOutput)?;
             let stream_suffix = stem.rsplit_once('.').map(|(_, s)| s).unwrap_or("");
@@ -129,7 +150,12 @@ impl Stage {
             if !meta.is_file() || meta.len() == 0 {
                 return Err(Failure::InvalidFile);
             }
-            let file = fs::File::open(&path).map_err(|_| Failure::InvalidFile)?;
+            // FlushFileBuffers (File::sync_all on Windows) requires write access.
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(cfg!(windows))
+                .open(&path)
+                .map_err(|_| Failure::InvalidFile)?;
             let dest = self.root.join(name);
             if fs::symlink_metadata(&dest).is_ok() {
                 return Err(Failure::Publish);
@@ -154,6 +180,26 @@ impl Stage {
         Ok(out)
     }
 }
+/// Compare the reported parent lexically, without opening a reported drive/share
+/// or normalizing traversal. Accept the ordinary spelling of a verbatim stage path.
+#[cfg(windows)]
+fn same_windows_directory(a: &Path, b: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    fn prefix(c: Component<'_>) -> Option<Prefix<'_>> {
+        let Component::Prefix(p) = c else { return None };
+        Some(match p.kind() {
+            Prefix::VerbatimDisk(d) => Prefix::Disk(d),
+            Prefix::VerbatimUNC(s, d) => Prefix::UNC(s, d),
+            p => p,
+        })
+    }
+    if !a.is_absolute() || !b.is_absolute() {
+        return false;
+    }
+    let (mut a, mut b) = (a.components(), b.components());
+    a.next().and_then(prefix) == b.next().and_then(prefix) && a.eq(b)
+}
+
 #[derive(Default)]
 pub(crate) struct Protocol {
     pub title: Option<String>,
