@@ -43,14 +43,38 @@ fn main() -> Result<()> {
         Some(p) => p,
         None => default_profile()?,
     };
-    iced::application(move || App::boot(dir.clone()), App::dispatch, App::view)
-        .title("duckTracker")
-        .subscription(App::subscription)
-        .window(window::Settings {
-            size: Size::new(1024., 720.),
-            min_size: Some(Size::new(700., 520.)),
-            ..Default::default()
-        })
-        .run()
-        .map_err(|e| anyhow::anyhow!("Opening duckTracker: {e}"))
+    // Keep the outer lease and its IPC runtime alive past the entire iced lifetime.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink: desktop_shell::Sink = std::sync::Arc::new(move |e| {
+        let _ = tx.send(e);
+    });
+    let _primary = match rt.block_on(desktop_shell::instance::acquire(&dir, sink.clone()))? {
+        desktop_shell::instance::Instance::Primary(primary) => primary,
+        desktop_shell::instance::Instance::Activated => return Ok(()),
+    };
+    let native = std::cell::RefCell::new(Some(screen::Native::new(rx, sink, rt.handle().clone())));
+    iced::application(
+        move || {
+            App::start(
+                dir.clone(),
+                native.borrow_mut().take().expect("single UI owner"),
+            )
+        },
+        App::dispatch,
+        App::view,
+    )
+    .title("duckTracker")
+    .subscription(App::subscription)
+    .window(window::Settings {
+        exit_on_close_request: false,
+        size: Size::new(1024., 720.),
+        min_size: Some(Size::new(700., 520.)),
+        ..Default::default()
+    })
+    .run()
+    .map_err(|e| anyhow::anyhow!("Opening duckTracker: {e}"))
 }

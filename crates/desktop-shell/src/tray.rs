@@ -21,6 +21,7 @@ mod platform {
     struct Item {
         sink: Sink,
         online: Arc<AtomicBool>,
+        status: Option<String>,
     }
     impl ksni::Tray for Item {
         fn id(&self) -> String {
@@ -36,15 +37,24 @@ mod platform {
             (self.sink)(Event::Show);
         }
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-            MENU.into_iter()
-                .map(|(label, event)| {
+            self.status
+                .iter()
+                .map(|label| {
+                    ksni::menu::StandardItem {
+                        label: label.clone(),
+                        enabled: false,
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .chain(MENU.into_iter().map(|(label, event)| {
                     ksni::menu::StandardItem {
                         label: label.into(),
                         activate: Box::new(move |t: &mut Self| (t.sink)(event.clone())),
                         ..Default::default()
                     }
                     .into()
-                })
+                }))
                 .collect()
         }
         fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
@@ -57,23 +67,29 @@ mod platform {
         handle: ksni::Handle<Item>,
         online: Arc<AtomicBool>,
         monitor: JoinHandle<()>,
+        rt: Handle,
     }
     impl Tray {
         /// Call from the GUI event thread outside Tokio, with a running multithread runtime.
         pub fn install(rt: &Handle, sink: Sink) -> Result<Self> {
+            rt.block_on(Self::install_async(sink))
+        }
+        pub async fn install_async(sink: Sink) -> Result<Self> {
+            let rt = Handle::current();
             let online = Arc::new(AtomicBool::new(true));
             let item = Item {
                 sink: sink.clone(),
                 online: online.clone(),
+                status: None,
             };
-            let (handle, bus) = rt.block_on(async {
+            let (handle, bus) = {
                 timeout(Duration::from_secs(3), async {
                     let bus = zbus::Connection::session().await?;
                     let handle = item.spawn().await?;
                     Ok::<_, anyhow::Error>((handle, bus))
                 })
-                .await?
-            })?;
+                .await??
+            };
             let state = online.clone();
             let monitor = rt.spawn(async move {
                 loop {
@@ -105,10 +121,17 @@ mod platform {
                 handle,
                 online,
                 monitor,
+                rt,
             })
         }
         pub fn available(&self) -> bool {
             self.online.load(Ordering::Acquire) && !self.handle.is_closed()
+        }
+        pub fn set_status(&mut self, label: String) {
+            let handle = self.handle.clone();
+            self.rt.spawn(async move {
+                handle.update(|item| item.status = Some(label)).await;
+            });
         }
         pub fn poll(&self) {} // Linux dispatches directly from the bus.
     }
@@ -129,6 +152,8 @@ mod platform {
     };
     pub struct Tray {
         icon: TrayIcon,
+        menu: Menu,
+        status: Option<MenuItem>,
         items: Vec<(MenuId, Event)>,
         sink: Sink,
     }
@@ -158,13 +183,29 @@ mod platform {
             let icon = TrayIconBuilder::new()
                 .with_icon(Icon::from_rgba(rgba, 16, 16)?)
                 .with_tooltip("duckTracker")
-                .with_menu(Box::new(menu))
+                .with_menu(Box::new(menu.clone()))
                 .with_menu_on_left_click(false)
                 .build()?;
-            Ok(Self { icon, items, sink })
+            Ok(Self {
+                icon,
+                menu,
+                status: None,
+                items,
+                sink,
+            })
         }
         pub fn available(&self) -> bool {
             true
+        }
+        pub fn set_status(&mut self, label: String) {
+            if let Some(item) = &self.status {
+                item.set_text(label)
+            } else {
+                let item = MenuItem::new(label, false, None);
+                if self.menu.prepend(&item).is_ok() {
+                    self.status = Some(item);
+                }
+            }
         }
         /// Call periodically from the UI event loop (one tray per process).
         pub fn poll(&self) {

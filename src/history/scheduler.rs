@@ -144,8 +144,14 @@ impl SqlStore {
         s: &Settings,
         port: u16,
         extension: Option<&str>,
+        desktop: Option<crate::preferences::Preferences>,
     ) -> Result<(), Error> {
         let mut v = preferences(&self.h.db).map_err(invalid)?;
+        if let Some(p) = desktop {
+            v["minimizeToTray"] = json!(p.minimize_to_tray);
+            v["showNotifications"] = json!(p.show_notifications);
+            v["language"] = json!(p.language);
+        }
         v["httpPort"] = json!(port);
         v["wsPort"] = json!(port);
         let tx = self.h.db.transaction().map_err(invalid)?;
@@ -401,6 +407,9 @@ impl HistoryStore {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+    pub(crate) fn desktop_preferences(&self) -> Result<crate::preferences::Preferences> {
+        Ok(serde_json::from_value(preferences(&self.db)?)?)
     }
     pub(crate) fn port(&self) -> Result<u16> {
         let v = preferences(&self.db)?;

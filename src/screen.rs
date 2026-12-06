@@ -1,4 +1,9 @@
+mod native;
 mod settings;
+use desktop_shell::{opening, tools};
+use ducktracker::preferences::{Language, Preferences};
+pub(crate) use native::Native;
+use native::ShellMsg;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +31,20 @@ enum Tab {
 pub(crate) enum Message {
     Downloads,
     Settings,
+    Shell(ShellMsg),
+    Add,
+    CancelInput,
+    Clipboard(u64, Option<String>),
+    ChooseFolder,
+    Folder(Result<Option<PathBuf>, String>),
+    Versions(bool),
+    VersionsReady(tools::Installed, tools::Installed, Option<tools::Update>),
+    Language(Language),
+    Tray(bool),
+    Notifications(bool),
+    AskSave(bool),
+    DismissSave,
+    Restart,
     Refresh,
     Poll,
     Filter(Option<Status>),
@@ -72,6 +91,15 @@ pub(crate) struct App {
     adapter: Option<Arc<Adapter>>,
     changes: Option<broadcast::Receiver<Change>>,
     url: String,
+    input_open: bool,
+    input_generation: u64,
+    native: Option<Native>,
+    prefs: Preferences,
+    saved: Preferences,
+    save_prompt: Option<bool>,
+    picking: bool,
+    probing: bool,
+    versions: Option<(tools::Installed, tools::Installed, Option<tools::Update>)>,
     draft: Settings,
     concurrency: String,
     port: String,
@@ -83,20 +111,40 @@ pub(crate) struct App {
     selected: Option<PublicTask>,
 }
 impl App {
+    #[cfg(test)]
     pub fn boot(profile: PathBuf) -> (Self, iced::Task<Message>) {
+        Self::boot_inner(profile, None)
+    }
+    pub fn start(profile: PathBuf, native: Native) -> (Self, iced::Task<Message>) {
+        Self::boot_inner(profile, Some(native))
+    }
+    fn boot_inner(profile: PathBuf, native: Option<Native>) -> (Self, iced::Task<Message>) {
         let mut app = Self::new(profile);
-        match Desktop::open(
+        let runtime = native.as_ref().map(|n| n.runtime.clone());
+        app.native = native;
+        match Desktop::open_with_notices(
             &app.profile,
             &trusted_tool(),
             default_settings(&app.profile),
+            move |notice, policy| {
+                if let Some(rt) = &runtime {
+                    rt.spawn(async move {
+                        if policy.send(notice).await.is_err() {
+                            eprintln!("Desktop notification unavailable");
+                        }
+                    });
+                }
+            },
         ) {
             Ok(d) => {
                 let a = d.adapter();
                 match a
                     .settings()
-                    .and_then(|(s, p)| Ok((s, p, a.trusted_extension()?)))
+                    .and_then(|(s, p)| Ok((s, p, a.trusted_extension()?, a.preferences()?)))
                 {
-                    Ok((s, p, id)) => {
+                    Ok((s, p, id, prefs)) => {
+                        app.saved = prefs;
+                        app.prefs = prefs;
                         app.concurrency = s.concurrency.to_string();
                         app.draft = s;
                         app.port = p.to_string();
@@ -143,6 +191,15 @@ impl App {
             adapter: None,
             changes: None,
             url: String::new(),
+            input_open: false,
+            input_generation: 0,
+            native: None,
+            prefs: Preferences::default(),
+            saved: Preferences::default(),
+            save_prompt: None,
+            picking: false,
+            probing: false,
+            versions: None,
             configuring: false,
             pairing: None,
             notice: String::new(),
@@ -182,14 +239,125 @@ impl App {
         }
     }
     pub fn subscription(&self) -> Subscription<Message> {
-        if self.host.is_some() || (self.tab == Tab::Downloads && self.page.is_some()) {
-            time::every(Duration::from_millis(250)).map(|_| Message::Poll)
-        } else {
-            Subscription::none()
-        }
+        Subscription::batch([
+            time::every(Duration::from_millis(200)).map(|_| Message::Poll),
+            iced::window::open_events().map(|id| Message::Shell(ShellMsg::Window(id))),
+            iced::window::close_requests().map(|_| Message::Shell(ShellMsg::Close)),
+        ])
     }
     pub fn dispatch(&mut self, message: Message) -> iced::Task<Message> {
+        if self.native.as_ref().is_some_and(|n| n.shutting_down)
+            && !matches!(message, Message::Shell(ShellMsg::Shutdown(_)))
+        {
+            return iced::Task::none();
+        }
         match message {
+            Message::Shell(event) => return self.shell(event),
+            Message::Poll => {
+                self.update(Message::Poll);
+                return self.shell(ShellMsg::Tick);
+            }
+            Message::Add | Message::Paste => {
+                if !self.input_open && matches!(message, Message::Paste) {
+                    return iced::Task::none();
+                }
+                self.input_open = true;
+                self.input_generation += 1;
+                let generation = self.input_generation;
+                return iced::clipboard::read().map(move |v| Message::Clipboard(generation, v));
+            }
+            Message::Clipboard(g, v) => {
+                if self.input_open
+                    && self.input_generation == g
+                    && let Some(raw) = v
+                    && Source::parse(raw.trim()).is_ok()
+                {
+                    self.url = raw.trim().to_owned();
+                }
+            }
+            Message::CancelInput => {
+                self.input_open = false;
+                self.url.clear();
+                self.input_generation += 1;
+            }
+            Message::ChooseFolder if !self.picking => {
+                self.picking = true;
+                return iced::Task::perform(
+                    async { opening::pick_folder().await.map_err(|e| e.to_string()) },
+                    Message::Folder,
+                );
+            }
+            Message::Folder(result) => {
+                self.picking = false;
+                match result {
+                    Ok(Some(p)) => self.draft.destination = p,
+                    Ok(None) => (),
+                    Err(e) => self.notice = e,
+                }
+            }
+            Message::Versions(update) if !self.probing => {
+                self.probing = true;
+                return iced::Task::perform(
+                    async move {
+                        let tool = trusted_tool();
+                        let ff = ducktracker::desktop::installed_path("ffmpeg");
+                        let (a, b) = tokio::join!(
+                            tools::installed(tools::Tool::YtDlp, &tool),
+                            tools::installed(tools::Tool::Ffmpeg, &ff)
+                        );
+                        let check = if update {
+                            Some(tools::check_yt_dlp(&a).await)
+                        } else {
+                            None
+                        };
+                        (a, b, check)
+                    },
+                    |(a, b, c)| Message::VersionsReady(a, b, c),
+                );
+            }
+            Message::VersionsReady(a, b, c) => {
+                self.probing = false;
+                self.versions = Some((a, b, c));
+            }
+            Message::Open(id, media) => {
+                let Some(a) = self.adapter.clone() else {
+                    return iced::Task::none();
+                };
+                return iced::Task::perform(
+                    async move {
+                        async {
+                            let (target, root) =
+                                tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                                    Ok((a.open_target(id, media)?, a.settings()?.0.destination))
+                                })
+                                .await??;
+                            if media {
+                                opening::open_media(&root, std::path::Path::new(&target)).await?;
+                            } else {
+                                opening::open_source(&target).await?;
+                            }
+                            Ok::<_, anyhow::Error>("Opened.".into())
+                        }
+                        .await
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::Done,
+                );
+            }
+            Message::AskSave(reset) => {
+                self.save_prompt = Some(reset);
+            }
+            Message::DismissSave => {
+                self.save_prompt = None;
+            }
+            Message::Defaults => {
+                if self.save_prompt != Some(true) {
+                    return iced::Task::none();
+                }
+                self.update(Message::Defaults);
+                self.save_prompt = Some(false);
+                return self.dispatch(Message::Save);
+            }
             Message::CopyPairing => {
                 if let Some((code, t)) = &self.pairing
                     && t.elapsed() < Duration::from_secs(120)
@@ -198,14 +366,21 @@ impl App {
                 }
                 return iced::Task::none();
             }
-            Message::Paste => {
-                return iced::clipboard::read().map(|v| Message::Input(v.unwrap_or_default()));
-            }
-            Message::Submit | Message::Open(..) | Message::Stop(_) | Message::Retry(_) => {
+            Message::Submit | Message::Stop(_) | Message::Retry(_) => {
+                if matches!(message, Message::Submit) {
+                    if !self.input_open || Source::parse(self.url.trim()).is_err() {
+                        return iced::Task::none();
+                    }
+                    self.input_open = false;
+                    self.input_generation += 1;
+                }
                 let Some(a) = self.adapter.clone() else {
                     return iced::Task::none();
                 };
                 let url = self.url.trim().to_owned();
+                if matches!(message, Message::Submit) {
+                    self.url.clear();
+                }
                 return iced::Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
@@ -217,10 +392,6 @@ impl App {
                                 Message::Retry(at) => a
                                     .retry(at)
                                     .map_err(|e| anyhow::anyhow!("Retry rejected: {e:?}"))?,
-                                Message::Open(id, media) => {
-                                    open::that(a.open_target(id, media)?)?;
-                                    return Ok("Opened.".into());
-                                }
                                 _ => unreachable!(),
                             };
                             Ok(format!(
@@ -238,13 +409,17 @@ impl App {
                     Message::Done,
                 );
             }
-            Message::Save | Message::Restore => {
+            Message::Save | Message::Restore | Message::Restart => {
+                if matches!(message, Message::Save) && self.save_prompt.take() != Some(false) {
+                    return iced::Task::none();
+                }
                 let Some(host) = self.host.clone() else {
                     return iced::Task::none();
                 };
                 if self.configuring {
                     return iced::Task::none();
                 }
+                let prefs = self.prefs;
                 let mut draft = self.draft.clone();
                 let port = self.port.parse::<u16>();
                 let n = self.concurrency.parse::<usize>();
@@ -255,13 +430,20 @@ impl App {
                         let mut h = host.lock().await;
                         let result = if matches!(message, Message::Restore) {
                             h.restore_listener().await
+                        } else if matches!(message, Message::Restart) {
+                            h.restart_listener().await
                         } else {
                             async {
                                 draft.concurrency = n?;
                                 let p = port?;
                                 anyhow::ensure!(p >= 1024, "Use a port between 1024 and 65535");
-                                h.configure(draft, p, (!ext.is_empty()).then_some(ext.as_str()))
-                                    .await?;
+                                h.configure_desktop(
+                                    draft,
+                                    p,
+                                    (!ext.is_empty()).then_some(ext.as_str()),
+                                    Some(prefs),
+                                )
+                                .await?;
                                 Ok(())
                             }
                             .await
@@ -273,6 +455,16 @@ impl App {
                     Message::Configured,
                 );
             }
+            Message::Configured(result) => {
+                self.update(Message::Configured(result));
+                return self.shell(ShellMsg::Apply);
+            }
+            Message::Settings => {
+                self.update(Message::Settings);
+                if self.versions.is_none() {
+                    return self.dispatch(Message::Versions(false));
+                }
+            }
             _ => self.update(message),
         }
         iced::Task::none()
@@ -280,6 +472,7 @@ impl App {
     pub fn update(&mut self, message: Message) {
         match message {
             Message::Input(v) => {
+                self.input_generation += 1;
                 self.url = v;
                 return;
             }
@@ -312,12 +505,16 @@ impl App {
                 self.concurrency = self.draft.concurrency.to_string();
                 self.port = "8080".into();
                 self.extension.clear();
+                self.prefs = Preferences::default();
                 return;
             }
             Message::Configured(res) => {
                 self.configuring = false;
                 match res {
                     Ok(p) => {
+                        if let Some(Ok(pref)) = self.adapter.as_ref().map(|a| a.preferences()) {
+                            self.saved = pref;
+                        }
                         self.effective = p;
                         self.pairing = None;
                         self.notice = "Settings active.".into()
@@ -346,7 +543,30 @@ impl App {
                 self.reload();
                 return;
             }
-            Message::Restore
+            Message::Language(v) => {
+                self.prefs.language = v;
+                return;
+            }
+            Message::Tray(v) => {
+                self.prefs.minimize_to_tray = v;
+                return;
+            }
+            Message::Notifications(v) => {
+                self.prefs.show_notifications = v;
+                return;
+            }
+            Message::Shell(_)
+            | Message::Add
+            | Message::CancelInput
+            | Message::Clipboard(..)
+            | Message::Versions(_)
+            | Message::VersionsReady(..)
+            | Message::ChooseFolder
+            | Message::Folder(_)
+            | Message::AskSave(_)
+            | Message::DismissSave
+            | Message::Restart
+            | Message::Restore
             | Message::Save
             | Message::Submit
             | Message::Paste
@@ -408,11 +628,15 @@ impl App {
             }
             Message::Settings => {
                 self.tab = Tab::Settings;
+                self.input_open = false;
+                self.url.clear();
+                self.input_generation += 1;
                 self.confirmation = None;
                 return;
             }
             Message::Downloads => {
                 self.tab = Tab::Downloads;
+                self.save_prompt = None;
                 self.pairing = None;
             }
             Message::Refresh => {}
@@ -484,6 +708,17 @@ impl App {
     pub fn view(&self) -> Element<'_, Message> {
         let nav = row![
             text("duckTracker").size(23),
+            text(self.server_label()).size(14),
+            button("Restart server").on_press_maybe(
+                (self.host.is_some()
+                    && !self.configuring
+                    && (self.effective.is_some()
+                        || self
+                            .adapter
+                            .as_ref()
+                            .is_some_and(|_| !self.extension.is_empty())))
+                .then_some(Message::Restart)
+            ),
             space::horizontal(),
             button("Downloads")
                 .on_press_maybe((self.tab != Tab::Downloads).then_some(Message::Downloads)),
@@ -496,33 +731,64 @@ impl App {
             .padding(18)
             .spacing(10)
             .height(Fill);
+        if let Some(n) = &self.native {
+            if n.shutting_down {
+                return screen.push(text("Stopping workers…")).into();
+            }
+            if n.quit_prompt {
+                return screen
+                    .push(text(self.tr("Quit duckTracker?", "duckTracker를 종료할까요?")).size(24))
+                    .push(text(self.tr(
+                        "Active downloads will stop and be recovered on next launch.",
+                        "진행 중인 작업을 중단하고 다음 실행 때 복구합니다.",
+                    )))
+                    .push(
+                        row![
+                            button(self.tr("Keep running", "계속 실행"))
+                                .on_press(Message::Shell(ShellMsg::Stay)),
+                            button(self.tr("Quit", "종료"))
+                                .on_press(Message::Shell(ShellMsg::Quit))
+                        ]
+                        .spacing(8),
+                    )
+                    .into();
+            }
+        }
         if !self.notice.is_empty() {
             screen = screen.push(text(&self.notice).size(15));
         }
         if self.tab == Tab::Settings {
             return screen
-                .push(text("Settings").size(26))
+                .push(text(self.tr("Settings", "설정")).size(26))
                 .push(self.settings_panel())
                 .into();
         }
         let valid = Source::parse(self.url.trim()).ok();
-        screen = screen.push(
-            row![
-                text_input("YouTube video or playlist URL", &self.url)
-                    .on_input(Message::Input)
-                    .on_submit(Message::Submit),
-                button("Paste").on_press(Message::Paste),
-                button(if matches!(valid, Some(Source::Playlist(_))) {
-                    "Queue playlist"
-                } else {
-                    "Queue video"
-                })
-                .on_press_maybe(
-                    (valid.is_some() && self.adapter.is_some()).then_some(Message::Submit)
-                )
-            ]
-            .spacing(8),
-        );
+        if self.input_open {
+            screen = screen.push(
+                row![
+                    text_input("YouTube video or playlist URL", &self.url)
+                        .on_input(Message::Input)
+                        .on_submit(Message::Submit),
+                    button("Paste").on_press(Message::Paste),
+                    button("Cancel").on_press(Message::CancelInput),
+                    button(if matches!(valid, Some(Source::Playlist(_))) {
+                        "Queue playlist"
+                    } else {
+                        "Queue video"
+                    })
+                    .on_press_maybe(
+                        (valid.is_some() && self.adapter.is_some()).then_some(Message::Submit)
+                    )
+                ]
+                .spacing(8),
+            );
+        } else {
+            screen = screen.push(
+                button("Add download…")
+                    .on_press_maybe(self.adapter.is_some().then_some(Message::Add)),
+            );
+        }
         screen = screen.push(
             row![
                 text("Download history").size(26),

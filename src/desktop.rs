@@ -5,7 +5,9 @@ use crate::history::{
     HistoryStore,
     scheduler::{Scheduler, SqlStore},
 };
+use crate::preferences::Preferences;
 use anyhow::{Context, Result, ensure};
+use desktop_shell::{Notice, NotificationPolicy};
 use ducktracker_download_engine::{Error, Settings, Source};
 use extension_bridge::{self as wire, Backend, Bridge, ContentId, Task};
 use std::{
@@ -86,6 +88,9 @@ impl Adapter {
         }
         Ok(changed)
     }
+    pub fn preferences(&self) -> Result<Preferences> {
+        self.lock()?.history.desktop_preferences()
+    }
     pub fn trusted_extension(&self) -> Result<Option<String>> {
         self.lock()?.history.trusted_extension()
     }
@@ -160,17 +165,40 @@ pub struct Desktop {
     stop: Option<mpsc::Sender<()>>,
     ticker: Option<thread::JoinHandle<Result<()>>>,
     tool: PathBuf,
+    policy: NotificationPolicy,
 }
 impl Desktop {
     pub fn open(profile: &Path, tool: &Path, defaults: Settings) -> Result<Self> {
+        Self::open_with_notices(profile, tool, defaults, |_, _| {})
+    }
+    pub fn open_with_notices(
+        profile: &Path,
+        tool: &Path,
+        defaults: Settings,
+        notify: impl Fn(Notice, NotificationPolicy) + Send + 'static,
+    ) -> Result<Self> {
         let tasks = broadcast::channel(256).0;
         let changes = broadcast::channel(256).0;
         let store = SqlStore::open(profile, defaults.clone(), tasks.clone(), changes.clone())?;
-        let engine = Scheduler::open(store, tool, defaults, |_| {})?;
+        let history = HistoryStore::open(profile)?;
+        let policy = NotificationPolicy::new(history.desktop_preferences()?.show_notifications);
+        let p = policy.clone();
+        let engine = Scheduler::open(store, tool, defaults, move |event| {
+            use ducktracker_download_engine::{Event, Status};
+            if let Event::Changed(job) = event
+                && p.enabled()
+            {
+                match job.status {
+                    Status::Failed => notify(Notice::Failed, p.clone()),
+                    Status::Completed => notify(Notice::Completed, p.clone()),
+                    _ => (),
+                }
+            }
+        })?;
         let adapter = Arc::new(Adapter {
             owner: Mutex::new(Owner {
                 engine: Some(engine),
-                history: HistoryStore::open(profile)?,
+                history,
             }),
             tasks,
             changes,
@@ -196,6 +224,7 @@ impl Desktop {
             stop: Some(tx),
             ticker: Some(ticker),
             tool: tool.to_owned(),
+            policy,
         })
     }
     pub fn adapter(&self) -> Arc<Adapter> {
@@ -222,6 +251,18 @@ impl Desktop {
         }
         Ok(())
     }
+    pub async fn restart_listener(&mut self) -> Result<()> {
+        if let Some((_, bridge)) = self.bridge.as_mut() {
+            bridge.restart()?;
+        } else {
+            ensure!(
+                self.adapter.trusted_extension()?.is_some(),
+                "Listener disabled; configure a trusted extension first"
+            );
+            self.restore_listener().await?;
+        }
+        Ok(())
+    }
     pub fn approve(&self) -> Result<String> {
         Ok(self
             .bridge
@@ -243,6 +284,15 @@ impl Desktop {
         port: u16,
         extension: Option<&str>,
     ) -> Result<u16> {
+        self.configure_desktop(s, port, extension, None).await
+    }
+    pub async fn configure_desktop(
+        &mut self,
+        s: Settings,
+        port: u16,
+        extension: Option<&str>,
+        desktop: Option<Preferences>,
+    ) -> Result<u16> {
         s.validate()?;
         let replace = extension.is_some_and(|id| {
             !self
@@ -262,12 +312,15 @@ impl Desktop {
         let active = next.as_ref().map_or(port, |(_, b)| b.addr().port());
         let ext = extension.map(str::to_owned);
         let a = self.adapter.clone();
+        let policy = self.policy.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            a.lock()?
-                .engine
-                .as_mut()
-                .unwrap()
-                .configure(s, |store, s| store.configure(s, active, ext.as_deref()))?;
+            let mut owner = a.lock()?;
+            owner.engine.as_mut().unwrap().configure(s, |store, s| {
+                store.configure(s, active, ext.as_deref(), desktop)
+            })?;
+            if let Some(p) = desktop {
+                policy.set_enabled(p.show_notifications);
+            }
             Ok(())
         })
         .await??;
@@ -319,23 +372,26 @@ pub fn trusted_tool() -> PathBuf {
     if let Some(p) = std::env::var_os("DUCKTRACKER_YT_DLP") {
         return p.into();
     }
+    installed_path("yt-dlp")
+}
+pub fn installed_path(tool: &str) -> PathBuf {
     let name = if cfg!(windows) {
-        "yt-dlp.exe"
+        format!("{tool}.exe")
     } else {
-        "yt-dlp"
+        tool.to_owned()
     };
     std::env::var_os("PATH")
         .and_then(|path| {
             std::env::split_paths(&path)
                 .filter(|p| p.is_absolute())
-                .map(|p| p.join(name))
+                .map(|p| p.join(&name))
                 .find(|p| p.is_file())
         })
         .unwrap_or_else(|| {
             if cfg!(windows) {
-                PathBuf::from(r"C:\Program Files\yt-dlp\yt-dlp.exe")
+                PathBuf::from(r"C:\Program Files").join(tool).join(&name)
             } else {
-                PathBuf::from("/usr/bin/yt-dlp")
+                PathBuf::from("/usr/bin").join(name)
             }
         })
 }

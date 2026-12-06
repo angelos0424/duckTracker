@@ -69,6 +69,7 @@ pub struct Bridge {
     addr: SocketAddr,
     ctx: Arc<Context>,
     stop: Option<oneshot::Sender<()>>,
+    socket: std::net::TcpListener,
 }
 impl Bridge {
     pub async fn bind(
@@ -86,6 +87,14 @@ impl Bridge {
             ));
         }
         let listener = TcpListener::bind(addr).await?;
+        Self::serve(listener.into_std()?, extension_id, backend)
+    }
+    fn serve(
+        socket: std::net::TcpListener,
+        extension_id: &str,
+        backend: Arc<dyn Backend>,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::from_std(socket.try_clone()?)?;
         let addr = listener.local_addr()?;
         let ctx = Arc::new(Context {
             backend,
@@ -124,7 +133,18 @@ impl Bridge {
             addr,
             ctx,
             stop: Some(tx),
+            socket,
         })
+    }
+    /// Start a fresh authenticated service on the reserved socket without a bind gap.
+    /// Dropping the previous service retires credentials and its WebSockets, not jobs.
+    pub fn restart(&mut self) -> io::Result<()> {
+        *self = Self::serve(
+            self.socket.try_clone()?,
+            self.ctx.origin.trim_start_matches("chrome-extension://"),
+            self.ctx.backend.clone(),
+        )?;
+        Ok(())
     }
     pub fn addr(&self) -> SocketAddr {
         self.addr

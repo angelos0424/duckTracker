@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 directories = "6"
-open = "5"
+desktop-shell = { path = "crates/desktop-shell" }
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "tokio", "x11", "wayland"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 tempfile = "3"
