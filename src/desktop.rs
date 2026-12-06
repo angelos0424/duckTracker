@@ -208,15 +208,29 @@ impl Desktop {
         let ticker = thread::Builder::new()
             .name("download-scheduler".into())
             .spawn(move || {
+                let mut fault = None;
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     rx.recv_timeout(Duration::from_millis(35))
                 {
-                    if let Err(e) = a.lock()?.engine.as_mut().unwrap().tick() {
-                        let _ = a.changes.send(Change::Fault(e.to_string()));
-                        return Err(e.into());
+                    let mut owner = a
+                        .owner
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("scheduler unavailable"))?;
+                    let Some(engine) = owner.engine.as_mut() else {
+                        break;
+                    };
+                    if let Err(e) = engine.tick() {
+                        if fault.is_none() {
+                            let _ = a.changes.send(Change::Fault(e.to_string()));
+                            fault = Some(e);
+                        }
+                        // Faulted ticks only retry outstanding owned teardown.
+                        if engine.active_count() == 0 {
+                            break;
+                        }
                     }
                 }
-                Ok(())
+                fault.map_or(Ok(()), |e| Err(e.into()))
             })?;
         Ok(Self {
             adapter,
@@ -342,23 +356,34 @@ impl Desktop {
     }
     pub fn shutdown(&mut self) -> Result<()> {
         self.bridge.take();
+        // Retired HTTP/WS tasks and UI futures can still hold the adapter. Fence
+        // it under the ticker's lock. On uncertain teardown keep both the lease
+        // and ticker: the caller may retry shutdown without losing supervision.
+        let shutdown = {
+            let mut owner = self
+                .adapter
+                .owner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("scheduler unavailable"))?;
+            if let Some(engine) = owner.engine.as_mut() {
+                let result = engine.shutdown();
+                if engine.active_count() != 0 {
+                    return Err(Error::UnresolvedOwner.into());
+                }
+                owner.engine.take();
+                result
+            } else {
+                Ok(())
+            }
+        };
         self.stop.take();
         let tick = self
             .ticker
             .take()
             .map(|t| t.join().map_err(|_| anyhow::anyhow!("scheduler panicked")))
             .transpose()?;
-        // Retired HTTP/WS tasks and UI futures can still hold an Arc<Adapter>.
-        // Fence those handles and release the lease before reporting shutdown.
-        let mut owner = self
-            .adapter
-            .owner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("scheduler unavailable"))?;
-        if let Some(mut engine) = owner.engine.take() {
-            engine.shutdown()?;
-        }
         tick.transpose()?;
+        shutdown?;
         Ok(())
     }
 }

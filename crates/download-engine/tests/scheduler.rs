@@ -428,6 +428,49 @@ fn shutdown_reopen_one_recovery_then_terminal_reopen_no_replay() {
     assert_eq!(f.runs(A).len(), 2);
     assert_eq!(f.runs(B).len(), 1);
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn uncertain_wait_retains_handle_but_does_not_strand_other_runs() {
+    use rustix::process::{Pid, WaitOptions, waitpid};
+    let mut f = Fixture::new();
+    f.settings.concurrency = 2;
+    f.mode(A, "hold");
+    f.mode(B, "hold");
+    let mut e = f.open().unwrap();
+    let a = submit(&mut e, A);
+    let b = submit(&mut e, B);
+    let c = submit(&mut e, C);
+    until(&mut e, |_| {
+        f.mark(A, "ready").exists() && f.mark(B, "ready").exists()
+    });
+    // Simulate an embedding host stealing *only this test child's* exit status.
+    // The original group can no longer be safely signalled. Do not use wait(-1).
+    let leader = Pid::from_raw(e.job(a.row).unwrap().process_group.unwrap()).unwrap();
+    let uncertain_stage = fs::read_link(format!("/proc/{}/cwd", leader.as_raw_pid())).unwrap();
+    let other = pid(&f.mark(B, "ready"));
+    assert!(live(other));
+    f.release(A);
+    assert_eq!(
+        waitpid(Some(leader), WaitOptions::empty())
+            .unwrap()
+            .unwrap()
+            .0,
+        leader
+    );
+    for _ in 0..2 {
+        assert_eq!(e.tick(), Err(Error::UnresolvedOwner));
+        assert_eq!(e.shutdown(), Err(Error::UnresolvedOwner));
+        assert_eq!(e.active_count(), 1);
+        assert!(!live(other));
+        assert_eq!(e.job(a.row).unwrap().status, Status::Downloading);
+        assert_eq!(e.job(b.row).unwrap().status, Status::Downloading);
+        assert_eq!(e.job(c.row).unwrap().status, Status::Queued);
+        assert!(f.runs(C).is_empty());
+    }
+    drop(e);
+    assert!(uncertain_stage.is_dir()); // Drop must not assume helpers stopped.
+}
+
 #[test]
 fn recover_legacy_pending_queued_and_confirmed_absent_only() {
     let f = Fixture::new();

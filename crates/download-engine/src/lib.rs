@@ -209,11 +209,30 @@ impl<S: Store> Engine<S> {
             .filter(|j| j.attempt == a)
             .ok_or(Error::Stale)
     }
-    fn save(&mut self, j: Job) -> Result<(), Error> {
-        if let Err(e) = self.store.save(&j) {
-            self.mode = Mode::Faulted;
-            return Err(e);
+    /// The only teardown authority is the live Run, never a receipt from disk.
+    /// Visit every run even if one stop fails; retain uncertain handles for retry.
+    fn stop_owned(&mut self) -> Result<(), Error> {
+        self.runs.retain(|_, (_, run)| run.stop().is_err());
+        if self.runs.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::UnresolvedOwner)
         }
+    }
+    fn fault(&mut self, cause: Error) -> Error {
+        if self.mode != Mode::Faulted {
+            self.mode = Mode::Faulted;
+            // No more writes, events or dispatch. Preserve the initiating error;
+            // tick/shutdown retry teardown if any handle could not be stopped.
+            let _ = self.stop_owned();
+        }
+        cause
+    }
+    fn persist(&mut self, j: &Job) -> Result<(), Error> {
+        self.store.save(j).map_err(|e| self.fault(e))
+    }
+    fn save(&mut self, j: Job) -> Result<(), Error> {
+        self.persist(&j)?;
         let row = j.attempt.row;
         if j.status == Status::Queued {
             self.waiting.insert(row);
@@ -306,10 +325,7 @@ impl<S: Store> Engine<S> {
         self.ready()?;
         s.validate()?;
         if s != self.settings {
-            if let Err(e) = self.store.save_settings(&s) {
-                self.mode = Mode::Faulted;
-                return Err(e);
-            }
+            self.store.save_settings(&s).map_err(|e| self.fault(e))?;
             self.settings = s;
         }
         Ok(())
@@ -352,8 +368,7 @@ impl<S: Store> Engine<S> {
             .filter(|(token, _)| *token == a)
             .ok_or(Error::Stale)?;
         if let Err(e) = run.stop() {
-            self.mode = Mode::Faulted;
-            return Err(e);
+            return Err(self.fault(e));
         }
         self.runs.remove(&a.row);
         Ok(())
@@ -361,18 +376,19 @@ impl<S: Store> Engine<S> {
     /// Nonblocking pipe polling; synchronous disk commits and child teardown. Returns
     /// after a bounded number of dispatches even when the executable is missing.
     pub fn tick(&mut self) -> Result<(), Error> {
+        if self.mode == Mode::Faulted {
+            self.stop_owned()?;
+            return Err(Error::Closed);
+        }
         self.ready()?;
+        self.poll_and_dispatch().map_err(|e| self.fault(e))
+    }
+    fn poll_and_dispatch(&mut self) -> Result<(), Error> {
         let active: Vec<_> = self.runs.keys().copied().collect();
         for row in active {
             let (a, run) = self.runs.get_mut(&row).unwrap();
             let a = *a;
-            let finished = match run.poll() {
-                Ok(f) => f,
-                Err(e) => {
-                    self.mode = Mode::Faulted;
-                    return Err(e);
-                }
-            };
+            let finished = run.poll()?;
             let percent = run.protocol.progress.take();
             let title = run.protocol.title.take();
             if percent.is_some() || title.is_some() {
@@ -429,10 +445,7 @@ impl<S: Store> Engine<S> {
             j.title = t;
         }
         if &j != old {
-            if let Err(e) = self.store.save(&j) {
-                self.mode = Mode::Faulted;
-                return Err(e);
-            }
+            self.persist(&j)?;
             let event = Event::Progress {
                 attempt: a,
                 percent: j.progress,
@@ -480,15 +493,17 @@ impl<S: Store> Engine<S> {
         match self.mode {
             Mode::Stopped => return Ok(()),
             Mode::Faulted => {
-                self.runs.clear();
+                self.stop_owned()?;
                 return Err(Error::Closed);
             }
             Mode::Running => (),
         }
         self.mode = Mode::Faulted;
         let active: Vec<_> = self.runs.values().map(|(a, _)| *a).collect();
+        // Quiesce *all* owners first. A failed requeue write must never strand
+        // a later worker, and an unresolved stop must not produce a new attempt.
+        self.stop_owned()?;
         for a in active {
-            self.stop_run(a)?;
             let next = self.current(a)?.next_attempt()?;
             self.save(next)?;
         }

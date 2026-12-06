@@ -32,12 +32,10 @@ impl Stage {
             .map_err(|_| Failure::Destination)?;
         Ok(Self { dir, root })
     }
-    #[cfg(windows)]
     pub fn with_cleanup_disabled(mut self) -> Self {
         self.dir.disable_cleanup(true);
         self
     }
-    #[cfg(windows)]
     pub fn enable_cleanup(&mut self) {
         self.dir.disable_cleanup(false);
     }
