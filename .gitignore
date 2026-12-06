@@ -22,3 +22,5 @@ electron-app/.electron-cache/
 electron-app.zip
 electron-app/resources/*
 electron-app/release/*
+
+/target
