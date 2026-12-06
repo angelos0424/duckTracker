@@ -35,6 +35,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "url",
+ "windows-sys",
 ]
 
 [[package]]
