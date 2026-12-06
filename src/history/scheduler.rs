@@ -412,19 +412,53 @@ impl HistoryStore {
     ) -> Result<Option<(Task, ducktracker_download_engine::Attempt)>> {
         self.db.query_row("SELECT d.id,d.status,d.progress,coalesce(e.generation,1),coalesce(e.public_attempt,1),coalesce(e.revision,1) FROM downloads d LEFT JOIN engine_jobs e ON e.row_id=d.id WHERE d.url_id=? AND (e.row_id IS NOT NULL OR d.status IN ('cancelled','completed','failed'))",[id],|r|Ok((read_u64(r,0)?,HistoryStatus::read(r,1)?,r.get::<_,Option<f64>>(2)?,read_u64(r,3)?,r.get(4)?,r.get(5)?))).optional()?.map(|(row,status,p,generation,a,v)| Ok((public(id,status,a,v,p.unwrap_or_default().clamp(0.,100.) as u8)?,ducktracker_download_engine::Attempt{row,generation}))).transpose()
     }
+    pub(crate) fn attempt_clock(&self) -> Result<u32> {
+        Ok(self.db.query_row(
+            "SELECT value FROM engine_clock WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+    pub(crate) fn task_state(&self, id: &ContentId) -> Result<extension_bridge::TaskState> {
+        // Legacy terminal receipts can be returned by start/retry too. Do not
+        // invent a running worker for an imported unfinished or check-only row.
+        let mut stmt = self.db.prepare_cached("SELECT d.url_id,d.status,coalesce(d.progress,0),coalesce(e.public_attempt,1),coalesce(e.revision,1)
+            FROM downloads d LEFT JOIN engine_jobs e ON e.row_id=d.id WHERE d.url_id=?
+            AND (e.row_id IS NOT NULL OR d.status IN ('failed','completed','cancelled'))")?;
+        let mut rows = stmt.query([id.as_str()])?;
+        Ok(extension_bridge::TaskState {
+            task: rows.next()?.map(Self::read_public).transpose()?,
+            through_attempt: self.attempt_clock()?,
+        })
+    }
+    fn read_public(r: &rusqlite::Row<'_>) -> Result<Task> {
+        public(
+            &r.get::<_, String>(0)?,
+            HistoryStatus::read(r, 1)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get::<_, f64>(2)?.clamp(0., 100.) as u8,
+        )
+    }
     pub(crate) fn current_tasks(&self) -> Result<Vec<Task>> {
-        // No legacy history rows, paths, receipts, titles, or process metadata.
-        let mut stmt=self.db.prepare("SELECT d.url_id,d.status,d.progress,e.public_attempt,e.revision FROM engine_jobs e JOIN downloads d ON d.id=e.row_id ORDER BY e.row_id")?;
-        let mut rows = stmt.query([])?;
-        let mut out = vec![];
-        while let Some(r) = rows.next()? {
-            out.push(public(
-                &r.get::<_, String>(0)?,
-                HistoryStatus::read(r, 1)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(2)?,
-            )?)
+        // Seek the status index six times. Limit *before* looking up the engine
+        // projection, so even a large imported queue cannot turn this into a scan.
+        let mut stmt = self.db.prepare_cached("SELECT d.url_id,d.status,d.progress,e.public_attempt,e.revision
+            FROM (SELECT id,url_id,status,progress FROM downloads WHERE status=? ORDER BY id DESC LIMIT ?) d
+            JOIN engine_jobs e ON e.row_id=d.id ORDER BY d.id DESC")?;
+        let mut out = Vec::new();
+        for status in [
+            "downloading",
+            "pending",
+            "queued",
+            "failed",
+            "cancelled",
+            "completed",
+        ] {
+            let mut rows = stmt.query(params![status, extension_bridge::PER_STATUS as i64])?;
+            while let Some(r) = rows.next()? {
+                out.push(Self::read_public(r)?);
+            }
         }
         Ok(out)
     }

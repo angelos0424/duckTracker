@@ -15,7 +15,13 @@ test.each([
 test('ignore duplicate/older receipts; 100% progress is not completion', async () => {
   const merge = jest.fn(),
     publish = jest.fn();
-  const c = new BridgeClient(async () => [], merge, publish);
+  const c = new BridgeClient(
+    async () => [],
+    merge,
+    publish,
+    jest.fn(),
+    jest.fn(),
+  );
   const t = {
     urlId: 'vid',
     attempt: 2,

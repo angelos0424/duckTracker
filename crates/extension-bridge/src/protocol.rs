@@ -88,6 +88,22 @@ pub struct Task {
     /// Public, user-safe reason only; never raw tool output or filesystem paths.
     pub error: Option<String>,
 }
+// The overview samples each status independently; absence here never means deletion.
+pub const PER_STATUS: usize = 8;
+pub const OVERVIEW_LIMIT: usize = 6 * PER_STATUS;
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskState {
+    pub task: Option<Task>,
+    /// An absent ID cannot produce a later legitimate receipt at or below this clock.
+    pub through_attempt: u32,
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Removal {
+    pub url_id: ContentId,
+    pub through_attempt: u32,
+}
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Attempt {
@@ -107,7 +123,9 @@ pub trait Backend: Send + Sync + 'static {
     fn start(&self, download: Download) -> Result<Task>;
     fn stop(&self, at: Attempt) -> Result<Task>;
     fn retry(&self, at: Attempt) -> Result<Task>;
+    /// Bounded overview only. Use lookup for authoritative presence or absence.
     fn current(&self) -> Result<Vec<Task>>;
+    fn lookup(&self, id: &ContentId) -> Result<TaskState>;
     /// Add/remove only a `check` marker. Never remove/downgrade a download row.
     fn mark(&self, id: ContentId, marked: bool) -> Result<()>;
     /// Atomically add missing IDs as `check`, never overwrite or infer deletions.
@@ -116,4 +134,5 @@ pub trait Backend: Send + Sync + 'static {
     /// attempt by itself. Sorted unique IDs strictly after `after`, at most `limit` rows.
     fn history_page(&self, after: Option<&ContentId>, limit: usize) -> Result<Vec<ContentId>>;
     fn subscribe(&self) -> broadcast::Receiver<Task>;
+    fn subscribe_removed(&self) -> broadcast::Receiver<Removal>;
 }

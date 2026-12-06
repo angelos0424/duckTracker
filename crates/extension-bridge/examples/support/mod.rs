@@ -13,12 +13,14 @@ struct Rows {
 pub struct Fixture {
     rows: Mutex<Rows>,
     changes: broadcast::Sender<Task>,
+    removals: broadcast::Sender<Removal>,
 }
 impl Default for Fixture {
     fn default() -> Self {
         Self {
             rows: Mutex::default(),
             changes: broadcast::channel(64).0,
+            removals: broadcast::channel(64).0,
         }
     }
 }
@@ -79,7 +81,27 @@ impl Backend for Fixture {
         Ok(self.publish(t))
     }
     fn current(&self) -> Result<Vec<Task>> {
-        Ok(self.rows.lock().unwrap().jobs.values().cloned().collect())
+        let r = self.rows.lock().unwrap();
+        let mut counts = [0; 6];
+        Ok(r.jobs
+            .values()
+            .rev()
+            .take(OVERVIEW_LIMIT)
+            .filter(|t| {
+                let count = &mut counts[t.status as usize];
+                *count += 1;
+                *count <= PER_STATUS
+            })
+            .cloned()
+            .collect())
+    }
+    fn lookup(&self, id: &ContentId) -> Result<TaskState> {
+        let r = self.rows.lock().unwrap();
+        let task = r.jobs.get(id).cloned();
+        Ok(TaskState {
+            through_attempt: task.as_ref().map_or(0, |t| t.attempt),
+            task,
+        })
     }
     fn mark(&self, id: ContentId, marked: bool) -> Result<()> {
         let mut r = self.rows.lock().unwrap();
@@ -115,5 +137,8 @@ impl Backend for Fixture {
     }
     fn subscribe(&self) -> broadcast::Receiver<Task> {
         self.changes.subscribe()
+    }
+    fn subscribe_removed(&self) -> broadcast::Receiver<Removal> {
+        self.removals.subscribe()
     }
 }

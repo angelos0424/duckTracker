@@ -148,6 +148,7 @@ impl Bridge {
         let router = Router::new()
             .route("/pair", post(pair))
             .route("/download", post(download))
+            .route("/task", post(lookup))
             .route("/downloads", get(current).post(current_post))
             .route("/stop_download", post(stop))
             .route("/retry", post(retry))
@@ -310,7 +311,22 @@ async fn download(State(c): Ctx, h: HeaderMap, Json(d): Json<Start>) -> Http<Jso
     .await
 }
 async fn current(State(c): Ctx, h: HeaderMap) -> Http<Json<Vec<Task>>> {
-    operation(c, h, |backend| Ok(backend.current()?)).await
+    operation(c, h, |backend| {
+        let tasks = backend.current()?;
+        if tasks.len() > OVERVIEW_LIMIT {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(tasks)
+    })
+    .await
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Lookup {
+    url_id: ContentId,
+}
+async fn lookup(State(c): Ctx, h: HeaderMap, Json(req): Json<Lookup>) -> Http<Json<TaskState>> {
+    operation(c, h, move |backend| Ok(backend.lookup(&req.url_id)?)).await
 }
 async fn current_post(c: Ctx, h: HeaderMap, Json(_): Json<Empty>) -> Http<Json<Vec<Task>>> {
     current(c, h).await

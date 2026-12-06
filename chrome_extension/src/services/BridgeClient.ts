@@ -5,21 +5,35 @@ import {
   validSecret,
   BridgeHttpError,
 } from './ApiService';
-import { Task, task, newer, validId } from './bridgeProtocol';
+import {
+  State,
+  Task,
+  task,
+  advances,
+  validClock,
+  validId,
+} from './bridgeProtocol';
 
 // One worker owns the socket and ordered local side effects. Close/reconfigure
 // invalidates outstanding async reads before their results can be applied.
+export const CACHE_LIMIT = 64;
 export class BridgeClient {
   private epoch = 0;
   private socket?: WebSocket;
   private timer?: ReturnType<typeof setTimeout>;
   private retryDelay = 1000;
-  private latest = new Map<string, { task: Task; binding: string }>();
+  private latest = new Map<string, { state: State; binding: string }>();
   private tail: Promise<unknown> = Promise.resolve();
   constructor(
     private history: () => Promise<string[]>,
     private merge: (ids: string[]) => Promise<void>,
     private publish: (t: Task, binding: string) => Promise<void>,
+    private removed: (
+      id: string,
+      through: number,
+      binding: string,
+    ) => Promise<void>,
+    private refresh: (binding: string) => Promise<void>,
   ) {}
   ordered<T>(op: () => Promise<T>): Promise<T> {
     const p = this.tail.then(op);
@@ -47,19 +61,48 @@ export class BridgeClient {
       throw Error('Pairing changed');
     return { result, binding: s.binding };
   }
+  private remember(id: string, state: State, binding: string) {
+    this.latest.delete(id);
+    this.latest.set(id, { state, binding });
+    if (this.latest.size > CACHE_LIMIT)
+      this.latest.delete(this.latest.keys().next().value!);
+  }
+  private state(id: string, binding: string) {
+    const entry = this.latest.get(id);
+    return entry?.binding === binding ? entry.state : undefined;
+  }
+  async lookup(id: string, binding: string): Promise<State> {
+    const { result } = await this.call('task', { urlId: id }, binding);
+    if (!validClock(result?.throughAttempt)) throw Error('Invalid task lookup');
+    if (result.task === null) {
+      const missing = { task: null, throughAttempt: result.throughAttempt };
+      if (advances(missing, this.state(id, binding)))
+        this.remember(id, missing, binding);
+      return missing;
+    }
+    if (
+      !task(result.task) ||
+      result.task.urlId !== id ||
+      result.task.attempt > result.throughAttempt
+    )
+      throw Error('Invalid task lookup');
+    return { task: result.task };
+  }
   async accept(t: unknown, binding: string) {
     if (!task(t)) throw Error('Invalid task receipt');
-    const old = this.latest.get(t.urlId);
-    if (old?.binding === binding && !newer(t, old.task)) return;
+    if (!advances({ task: t }, this.state(t.urlId, binding))) return;
     const epoch = this.epoch;
     if (t.status === 'completed') await this.merge([t.urlId]);
     if (epoch !== this.epoch) return;
-    this.latest.set(t.urlId, { task: t, binding });
+    this.remember(t.urlId, { task: t }, binding);
     await this.publish(t, binding);
   }
-  get(id: string, binding?: string) {
-    const entry = this.latest.get(id);
-    return entry && entry.binding === binding ? entry.task : undefined;
+  get(id: string, binding: string) {
+    return this.state(id, binding)?.task ?? undefined;
+  }
+  obsolete(id: string, attempt: number, binding: string) {
+    const s = this.state(id, binding);
+    return s && !s.task && attempt <= s.throughAttempt;
   }
   private async connect(g: number, s: Session) {
     const retry = () => {
@@ -100,23 +143,40 @@ export class BridgeClient {
           send({ type: 'history-page', after: cursor });
         }
       };
+      // Do not turn a live burst during HTTP/Chrome storage I/O into an
+      // unbounded queue of event closures. Reconnect and re-read on overflow.
+      let pendingFrames = 0;
       ws.onmessage = (event) => {
+        if (!current()) return;
+        if (pendingFrames >= 128) {
+          ws.close();
+          return;
+        }
+        pendingFrames++;
         void this.ordered(async () => {
           if (!current()) return;
           if (typeof event.data !== 'string' || event.data.length > 32768)
             throw Error();
           const m = JSON.parse(event.data);
           if (m.type === 'ready' && phase === 'ready') {
-            const tasks = await request(s.endpoint, 'downloads', {}, s.token);
-            if (!Array.isArray(tasks)) throw Error();
-            for (const t of tasks) {
-              if (!current()) return;
-              await this.accept(t, s.binding);
-            }
+            // One invalidation per tab, not one status broadcast per DB row.
+            // Mounted toolbars ask for their own ID, including after worker loss.
+            await this.refresh(s.binding);
+            if (!current()) return;
             ids = [...new Set((await this.history()).filter(validId))];
             next();
           } else if (m.type === 'download-status' && phase !== 'ready') {
             await this.accept(m.payload, s.binding);
+          } else if (m.type === 'download-removed' && phase !== 'ready') {
+            const { urlId, throughAttempt } = m.payload;
+            if (!validId(urlId) || !validClock(throughAttempt)) throw Error();
+            const missing = { task: null, throughAttempt };
+            if (advances(missing, this.state(urlId, s.binding))) {
+              this.remember(urlId, missing, s.binding);
+            }
+            // A point read by one tab may have already cached this tombstone;
+            // other mounted tabs still need the committed removal.
+            await this.removed(urlId, throughAttempt, s.binding);
           } else if (m.type === 'synced' && phase === 'ack') {
             next();
           } else if (m.type === 'sync-history' && phase === 'page') {
@@ -143,7 +203,11 @@ export class BridgeClient {
               this.retryDelay = 1000;
             }
           } else throw Error();
-        }).catch(() => ws.close());
+        })
+          .catch(() => ws.close())
+          .finally(() => {
+            pendingFrames--;
+          });
       };
       ws.onerror = () => ws.close();
       ws.onclose = () => {
