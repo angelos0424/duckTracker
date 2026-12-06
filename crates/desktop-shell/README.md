@@ -1,6 +1,6 @@
 # desktop-shell
 
-Independent native desktop services for duckTracker #30. This is a **path dependency plus a runnable window/CLI consumer**, not a change to the root iced app. No database, scheduler, extension server, automatic version check or updater is started here.
+Native desktop services for duckTracker #30. The root iced executable now consumes this crate in production; see `../../docs/desktop-integration.md` for its lifecycle and actual-window smoke. The example below is a separate diagnostic harness. This crate alone starts no DB, scheduler, extension server or updater.
 
 ## Run it
 
@@ -44,4 +44,4 @@ cargo build --locked --example native
 xvfb-run -a env DUCKTRACKER_DISPOSABLE_X11=1 /usr/bin/python3 tests/linux_smoke.py target/debug/examples/native
 ```
 
-If `CARGO_TARGET_DIR` is set, substitute that `debug/examples/native`. The opt-in test needs `dbus-run-session`, Python dbus + gi, Xvfb, `xwininfo`, `xprop`, `xev`, `stdbuf` and libXtst. It observes an actual mapped/unmapped X11 window, an `_NET_ACTIVE_WINDOW` request for the same XID following a separate invocation, relaunch/quit, host loss and recovery after primary termination. Synthetic SNI, notification and portal services on a **real private D-Bus** witness registration/menu calls, suppression, canonical URLs, received file descriptors, and picker selection/cancel. No live browser, real media, human-visible popup or OS picker is claimed. Unit tests exercise actual tool processes and loopback HTTP release/error fixtures. Windows target checking is not a Windows desktop run. Final interactive platform QA and root UI/engine wiring are separate gates.
+If `CARGO_TARGET_DIR` is set, substitute that `debug/examples/native`. The opt-in test needs `dbus-run-session`, Python dbus + gi, Xvfb, `xwininfo`, `xprop`, `xev`, `stdbuf` and libXtst. It observes an actual mapped/unmapped X11 window, an `_NET_ACTIVE_WINDOW` request for the same XID following a separate invocation, relaunch/quit, host loss and recovery after primary termination. Synthetic SNI, notification and portal services on a **real private D-Bus** witness registration/menu calls, suppression, canonical URLs, received file descriptors, and picker selection/cancel. No live browser, real media, human-visible popup or OS picker is claimed. Unit tests exercise actual tool processes and loopback HTTP release/error fixtures. Windows target checking is not a Windows desktop run. The root application now has a separate integrated smoke; physical desktop and other-platform QA remain separate gates.

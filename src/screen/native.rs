@@ -35,6 +35,7 @@ pub(crate) struct Native {
     pub(super) runtime: Handle,
     window: Option<Id>,
     hide_supported: bool,
+    backend_known: bool,
     tray: Option<Tray>,
     hidden: bool,
     #[cfg(target_os = "linux")]
@@ -52,6 +53,7 @@ impl Native {
             runtime,
             window: None,
             hide_supported: false,
+            backend_known: false,
             tray: None,
             hidden: false,
             #[cfg(target_os = "linux")]
@@ -136,6 +138,7 @@ impl App {
             }
             ShellMsg::Backend(can_hide) => {
                 n.hide_supported = can_hide;
+                n.backend_known = true;
                 return self.shell(ShellMsg::Apply);
             }
             ShellMsg::Apply => {
@@ -175,7 +178,9 @@ impl App {
                 if n.hidden && !can_hide(n.tray.as_ref()) {
                     return n.show(None);
                 }
-                if let Some(id) = n.window {
+                if let Some(id) = n.window
+                    && n.backend_known
+                {
                     // Do not consume startup activations before a window exists.
                     if let Ok(e) = n.rx.try_recv() {
                         return self.shell(ShellMsg::Event(e));
@@ -215,7 +220,9 @@ impl App {
                     a.handled();
                 }
             }
-            ShellMsg::Event(Event::Activate(a)) => return n.show(Some(a)),
+            ShellMsg::Event(Event::Activate(a)) if n.hide_supported => return n.show(Some(a)),
+            ShellMsg::Event(Event::Activate(_)) => { /* Wayland/winit has no focus implementation: do not acknowledge a no-op. */
+            }
             ShellMsg::Event(Event::Show) => return n.show(None),
             ShellMsg::Event(Event::TrayLost) => {
                 if !can_hide(n.tray.as_ref()) {

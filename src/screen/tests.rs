@@ -4,6 +4,34 @@ use rusqlite::Connection;
 use tempfile::tempdir;
 
 #[test]
+fn clipboard_is_a_scoped_draft_not_an_admission() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let (mut app, _) = App::boot(dir.path().into());
+    let url = "https://youtu.be/AAAAAAAAAAA".to_owned();
+    let _ = app.dispatch(Message::Add);
+    let first = app.input_generation;
+    let _ = app.dispatch(Message::Clipboard(
+        first,
+        Some("not a supported link".into()),
+    ));
+    assert!(app.url.is_empty());
+    let _ = app.dispatch(Message::Clipboard(first, Some(url.clone())));
+    assert_eq!(app.url, url);
+    assert_eq!(app.page.as_ref().unwrap().total, 0);
+    let _ = app.dispatch(Message::Paste);
+    let old = app.input_generation;
+    app.update(Message::Input("typed".into()));
+    let _ = app.dispatch(Message::Clipboard(old, Some(url.clone())));
+    assert_eq!(app.url, "typed");
+    let _ = app.dispatch(Message::CancelInput);
+    let _ = app.dispatch(Message::Clipboard(old, Some(url)));
+    assert!(!app.input_open && app.url.is_empty());
+    let _ = app.dispatch(Message::Submit);
+    assert!(app.adapter.unwrap().current().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
 fn first_page_navigation_refresh_and_external_progress_use_the_real_store() -> anyhow::Result<()> {
     let dir = tempdir()?;
     let writer = HistoryStore::open(dir.path())?;

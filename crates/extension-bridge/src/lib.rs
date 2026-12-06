@@ -64,12 +64,44 @@ impl From<Failure> for StatusCode {
     }
 }
 type Ctx = State<Arc<Context>>;
+// Axum normally owns the accepting FD until its shutdown future is polled. Keep
+// it in a revocable slot so a synchronous Desktop::shutdown releases the port
+// even on a current-thread runtime with no intervening executor turn.
+#[derive(Clone)]
+struct AcceptSlot(Arc<Mutex<Option<TcpListener>>>);
+impl axum::serve::Listener for AcceptSlot {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let result = std::future::poll_fn(|cx| match self.0.lock().unwrap().as_ref() {
+                Some(listener) => listener.poll_accept(cx),
+                None => std::task::Poll::Pending,
+            })
+            .await;
+            match result {
+                Ok(c) => return c,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        }
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .local_addr()
+    }
+}
 /// Dropping this handle disables the endpoint and invalidates live credentials.
 pub struct Bridge {
     addr: SocketAddr,
     ctx: Arc<Context>,
     stop: Option<oneshot::Sender<()>>,
     socket: std::net::TcpListener,
+    accepting: AcceptSlot,
+    start: Option<oneshot::Sender<()>>,
 }
 impl Bridge {
     pub async fn bind(
@@ -77,23 +109,28 @@ impl Bridge {
         extension_id: &str,
         backend: Arc<dyn Backend>,
     ) -> io::Result<Self> {
-        if addr.ip() != Ipv4Addr::LOCALHOST
-            || extension_id.len() != 32
-            || !extension_id.bytes().all(|b| (b'a'..=b'p').contains(&b))
-        {
+        if addr.ip() != Ipv4Addr::LOCALHOST {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected 127.0.0.1 and a trusted Chrome extension ID",
             ));
         }
         let listener = TcpListener::bind(addr).await?;
-        Self::serve(listener.into_std()?, extension_id, backend)
+        let mut bridge = Self::prepare(listener.into_std()?, extension_id, backend)?;
+        bridge.activate();
+        Ok(bridge)
     }
-    fn serve(
+    fn prepare(
         socket: std::net::TcpListener,
         extension_id: &str,
         backend: Arc<dyn Backend>,
     ) -> io::Result<Self> {
+        if extension_id.len() != 32 || !extension_id.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid trusted extension ID",
+            ));
+        }
         let listener = TcpListener::from_std(socket.try_clone()?)?;
         let addr = listener.local_addr()?;
         let ctx = Arc::new(Context {
@@ -121,8 +158,14 @@ impl Bridge {
             .layer(DefaultBodyLimit::max(16 * 1024))
             .layer(middleware::from_fn_with_state(ctx.clone(), guard))
             .with_state(ctx.clone());
+        let accepting = AcceptSlot(Arc::new(Mutex::new(Some(listener))));
+        let listener = accepting.clone();
         let (tx, rx) = oneshot::channel();
+        let (start, ready) = oneshot::channel();
         tokio::spawn(async move {
+            if ready.await.is_err() {
+                return;
+            }
             let _ = axum::serve(listener, router)
                 .with_graceful_shutdown(async {
                     let _ = rx.await;
@@ -134,17 +177,28 @@ impl Bridge {
             ctx,
             stop: Some(tx),
             socket,
+            accepting,
+            start: Some(start),
         })
     }
     /// Start a fresh authenticated service on the reserved socket without a bind gap.
     /// Dropping the previous service retires credentials and its WebSockets, not jobs.
     pub fn restart(&mut self) -> io::Result<()> {
-        *self = Self::serve(
-            self.socket.try_clone()?,
-            self.ctx.origin.trim_start_matches("chrome-extension://"),
-            self.ctx.backend.clone(),
-        )?;
+        *self =
+            self.prepare_replacement(self.ctx.origin.trim_start_matches("chrome-extension://"))?;
+        self.activate();
         Ok(())
+    }
+    /// The replacement has no code, ticket or credential. Keep it private until
+    /// the settings transaction commits. Do not accept on the shared FD while
+    /// preparing: doing so could route old requests to an uncommitted origin.
+    pub fn prepare_replacement(&self, id: &str) -> io::Result<Self> {
+        Self::prepare(self.socket.try_clone()?, id, self.ctx.backend.clone())
+    }
+    pub fn activate(&mut self) {
+        if let Some(start) = self.start.take() {
+            let _ = start.send(());
+        }
     }
     pub fn addr(&self) -> SocketAddr {
         self.addr
@@ -175,6 +229,7 @@ impl Bridge {
 impl Drop for Bridge {
     fn drop(&mut self) {
         let mut a = self.ctx.auth();
+        self.accepting.0.lock().unwrap().take();
         a.retired = true;
         a.revoke();
         if let Some(tx) = self.stop.take() {

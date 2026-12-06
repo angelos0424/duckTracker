@@ -490,6 +490,142 @@ async fn receipt_write_failure_rolls_back_history_and_port_failure_keeps_old_ses
     Ok(())
 }
 
+#[tokio::test]
+async fn sync_shutdown_releases_accept_socket_before_next_executor_turn() -> Result<()> {
+    let r = Rig::new()?;
+    let mut h = r.open()?;
+    h.configure(r.defaults.clone(), 0, Some(EXT)).await?;
+    let addr = h.addr().unwrap();
+    h.shutdown()?;
+    let _now = std::net::TcpListener::bind(addr)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_port_restart_rotates_session_not_attempt_and_preferences_commit_together()
+-> Result<()> {
+    use desktop_shell::Notice;
+    use ducktracker::preferences::{Language, Preferences};
+    let r = Rig::new()?;
+    r.mode(A, "hold")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut h =
+        Desktop::open_with_notices(&r.profile, &r.tool, r.defaults.clone(), move |n, p| {
+            assert!(p.enabled());
+            tx.send(n).unwrap()
+        })?;
+    let prefs = Preferences {
+        language: Language::Ko,
+        minimize_to_tray: false,
+        show_notifications: false,
+    };
+    let port = h
+        .configure_desktop(r.defaults.clone(), 0, Some(EXT), Some(prefs))
+        .await?;
+    let w = Wire::pair(&h).await?;
+    let mut ws = w.ws().await?;
+    let a = h.adapter();
+    let first = a.submit(&vid(A), None)?;
+    process_ready(&r.ctl(A, "ready")).await?;
+    h.restart_listener().await?;
+    assert_eq!(h.addr().unwrap().port(), port);
+    // Old keep-alive connections may close during service restart. Verify the
+    // old bearer is explicitly rejected by the NEW service on a fresh socket.
+    let w = Wire {
+        http: Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()?,
+        ..w
+    };
+    assert_eq!(w.req("downloads", json!({})).send().await?.status(), 401);
+    timeout(Duration::from_secs(3), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if msg.is_close() {
+                break;
+            }
+        }
+    })
+    .await?;
+    let next = Wire::pair(&h).await?;
+    assert_eq!(
+        next.ok("downloads", json!({})).await?[0]["attempt"],
+        first.attempt
+    );
+    fs::write(r.ctl(A, "release"), "")?;
+    wait(&a, A, extension_bridge::Status::Completed, |_| true).await?;
+    assert!(rx.try_recv().is_err());
+    assert_eq!(r.runs(A)?.len(), 1);
+    let db = Connection::open(r.profile.join(DB_NAME))?;
+    db.execute_batch("CREATE TRIGGER fail_config BEFORE INSERT ON bridge_config BEGIN SELECT RAISE(ABORT,'test'); END;")?;
+    assert!(
+        h.configure_desktop(
+            r.defaults.clone(),
+            port,
+            Some(EXT),
+            Some(Preferences::default())
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(a.preferences()?, prefs);
+    db.execute_batch("DROP TRIGGER fail_config")?;
+    r.mode(B, "exit")?;
+    a.submit(&vid(B), None)?;
+    wait(&a, B, extension_bridge::Status::Failed, |_| true).await?;
+    assert!(rx.try_recv().is_err());
+    h.configure_desktop(
+        r.defaults.clone(),
+        port,
+        Some(EXT),
+        Some(Preferences::default()),
+    )
+    .await?;
+    a.submit(&vid(C), None)?;
+    wait(&a, C, extension_bridge::Status::Completed, |_| true).await?;
+    assert!(matches!(rx.try_recv(), Ok(Notice::Completed)));
+    a.submit(&vid(C), None)?;
+    assert!(rx.try_recv().is_err());
+    let new_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    assert!(
+        h.configure_desktop(r.defaults.clone(), port, Some("invalid"), Some(prefs))
+            .await
+            .is_err()
+    );
+    assert!(next.ok("downloads", json!({})).await?.is_array());
+    h.configure_desktop(r.defaults.clone(), port, Some(new_id), Some(prefs))
+        .await?;
+    let rotated = Client::builder().no_proxy().build()?;
+    let origin = format!("chrome-extension://{new_id}");
+    let req = |path: &str, body: Value| {
+        rotated
+            .post(format!("http://127.0.0.1:{port}/{path}"))
+            .header("origin", &origin)
+            .header("x-ducktracker-client", &origin)
+            .json(&body)
+    };
+    assert_eq!(
+        req("downloads", json!({}))
+            .bearer_auth(&next.token)
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    let session = req("pair", json!({"code":h.approve()?}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert!(session["token"].is_string());
+    h.shutdown()?;
+    assert!(h.restart_listener().await.is_err());
+    let restart = r.open()?;
+    assert_eq!(restart.adapter().preferences()?, prefs);
+    Ok(())
+}
+
 /// Check the installed CLI's actual before_dl/after_move emission through the
 /// application, without contacting YouTube or changing production URL admission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

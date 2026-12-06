@@ -237,6 +237,7 @@ impl Desktop {
         &self.tool
     }
     pub async fn restore_listener(&mut self) -> Result<()> {
+        self.adapter.lock().map(drop)?;
         if let Some(id) = self.adapter.trusted_extension()? {
             let (_, port) = self.adapter.settings()?;
             self.bridge = Some((
@@ -252,6 +253,7 @@ impl Desktop {
         Ok(())
     }
     pub async fn restart_listener(&mut self) -> Result<()> {
+        self.adapter.lock().map(drop)?;
         if let Some((_, bridge)) = self.bridge.as_mut() {
             bridge.restart()?;
         } else {
@@ -302,10 +304,16 @@ impl Desktop {
         });
         let next = if replace {
             let id = extension.unwrap();
-            Some((
-                id.to_owned(),
-                Bridge::bind((Ipv4Addr::LOCALHOST, port).into(), id, self.adapter.clone()).await?,
-            ))
+            let listener = if let Some((_, old)) = self
+                .bridge
+                .as_ref()
+                .filter(|(_, b)| b.addr().port() == port)
+            {
+                old.prepare_replacement(id)?
+            } else {
+                Bridge::bind((Ipv4Addr::LOCALHOST, port).into(), id, self.adapter.clone()).await?
+            };
+            Some((id.to_owned(), listener))
         } else {
             None
         };
@@ -326,6 +334,9 @@ impl Desktop {
         .await??;
         if next.is_some() || extension.is_none() {
             self.bridge = next;
+            if let Some((_, bridge)) = &mut self.bridge {
+                bridge.activate();
+            }
         }
         Ok(active)
     }

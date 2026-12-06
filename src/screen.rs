@@ -106,6 +106,7 @@ pub(crate) struct App {
     extension: String,
     effective: Option<u16>,
     configuring: bool,
+    listener_configured: bool,
     pairing: Option<(String, std::time::Instant)>,
     notice: String,
     selected: Option<PublicTask>,
@@ -148,6 +149,7 @@ impl App {
                         app.concurrency = s.concurrency.to_string();
                         app.draft = s;
                         app.port = p.to_string();
+                        app.listener_configured = id.is_some();
                         app.extension = id.unwrap_or_default();
                     }
                     Err(e) => {
@@ -201,6 +203,7 @@ impl App {
             probing: false,
             versions: None,
             configuring: false,
+            listener_configured: false,
             pairing: None,
             notice: String::new(),
             selected: None,
@@ -456,8 +459,11 @@ impl App {
                 );
             }
             Message::Configured(result) => {
+                let applied = result.is_ok();
                 self.update(Message::Configured(result));
-                return self.shell(ShellMsg::Apply);
+                if applied {
+                    return self.shell(ShellMsg::Apply);
+                }
             }
             Message::Settings => {
                 self.update(Message::Settings);
@@ -515,6 +521,7 @@ impl App {
                         if let Some(Ok(pref)) = self.adapter.as_ref().map(|a| a.preferences()) {
                             self.saved = pref;
                         }
+                        self.listener_configured = p.is_some();
                         self.effective = p;
                         self.pairing = None;
                         self.notice = "Settings active.".into()
@@ -710,14 +717,8 @@ impl App {
             text("duckTracker").size(23),
             text(self.server_label()).size(14),
             button("Restart server").on_press_maybe(
-                (self.host.is_some()
-                    && !self.configuring
-                    && (self.effective.is_some()
-                        || self
-                            .adapter
-                            .as_ref()
-                            .is_some_and(|_| !self.extension.is_empty())))
-                .then_some(Message::Restart)
+                (self.host.is_some() && !self.configuring && self.listener_configured)
+                    .then_some(Message::Restart)
             ),
             space::horizontal(),
             button("Downloads")
