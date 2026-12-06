@@ -1,4 +1,6 @@
-# SQLite history and iced Downloads — local handoff
+# SQLite history and iced Downloads — historical component handoff
+
+The assembled application now uses the production adapter described in [desktop integration](desktop-integration.md). Results and future-work notes below refer only to the component revision.
 
 Tested source: `869baa8676ad1e3ba2b5535f0814f00f563d9187` on `feat/rust-history-workspace`, based on `3e4bab8c68eb38199e406c2eaaef413df92a59c9`. Electron schema reference: `833b26562d1bb8c8489ad7611e2822783fd518c6`, `electron-app/src/server/DatabaseManager.ts`. This is the history slice, not acceptance of the whole #30 desktop rewrite.
 

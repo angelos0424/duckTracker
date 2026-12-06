@@ -29,6 +29,8 @@ export const TrackToolbar: React.FC<TrackToolbarProps> = ({ els, isPlayList }) =
       </button>
       <button
         className="download-btn"
+        aria-label={isDownloading ? 'Stop download' : isPlayList ? 'Download playlist' : 'Download video'}
+        title={isDownloading ? 'Stop download' : isPlayList ? 'Download playlist' : 'Download video'}
         onClick={download}
       >
         {isDownloading ? (

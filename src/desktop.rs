@@ -18,7 +18,7 @@ use std::{
 use tokio::sync::broadcast;
 
 struct Owner {
-    engine: Scheduler,
+    engine: Option<Scheduler>,
     history: HistoryStore,
 }
 pub struct Adapter {
@@ -28,16 +28,19 @@ pub struct Adapter {
 }
 impl Adapter {
     fn lock(&self) -> Result<MutexGuard<'_, Owner>> {
-        self.owner
+        let owner = self
+            .owner
             .lock()
-            .map_err(|_| anyhow::anyhow!("scheduler unavailable"))
+            .map_err(|_| anyhow::anyhow!("scheduler unavailable"))?;
+        ensure!(owner.engine.is_some(), "scheduler has shut down");
+        Ok(owner)
     }
     pub fn subscribe_changes(&self) -> broadcast::Receiver<Change> {
         self.changes.subscribe()
     }
     pub fn submit(&self, url: &str, claimed: Option<&str>) -> Result<Task> {
         let mut o = self.lock()?;
-        let receipt = o.engine.submit(url, claimed)?;
+        let receipt = o.engine.as_mut().unwrap().submit(url, claimed)?;
         Ok(o.history
             .task(receipt.job.source.id())?
             .context("committed task missing")?
@@ -47,7 +50,7 @@ impl Adapter {
         Ok(self.lock()?.history.task(id)?.map(|p| p.0))
     }
     fn action(&self, at: wire::Attempt, retry: bool) -> wire::Result<Task> {
-        let mut o = self.owner.lock().map_err(|_| wire::Failure::Unavailable)?;
+        let mut o = self.lock().map_err(|_| wire::Failure::Unavailable)?;
         let (public, token) = o
             .history
             .task(at.url_id.as_str())
@@ -57,9 +60,17 @@ impl Adapter {
             return Err(wire::Failure::Conflict);
         }
         if retry {
-            o.engine.retry(token).map_err(wire_error)?;
+            o.engine
+                .as_mut()
+                .unwrap()
+                .retry(token)
+                .map_err(wire_error)?;
         } else if public.status != wire::Status::Cancelled {
-            o.engine.cancel(token).map_err(wire_error)?;
+            o.engine
+                .as_mut()
+                .unwrap()
+                .cancel(token)
+                .map_err(wire_error)?;
         }
         Ok(o.history
             .task(at.url_id.as_str())
@@ -80,10 +91,13 @@ impl Adapter {
     }
     pub fn settings(&self) -> Result<(Settings, u16)> {
         let o = self.lock()?;
-        Ok((o.engine.settings().clone(), o.history.port()?))
+        Ok((
+            o.engine.as_ref().unwrap().settings().clone(),
+            o.history.port()?,
+        ))
     }
     fn marks(&self, ids: &[ContentId], marked: bool) -> wire::Result<()> {
-        let mut o = self.owner.lock().map_err(|_| wire::Failure::Unavailable)?;
+        let mut o = self.lock().map_err(|_| wire::Failure::Unavailable)?;
         if o.history
             .marks(ids, marked)
             .map_err(|_| wire::Failure::Unavailable)?
@@ -155,7 +169,7 @@ impl Desktop {
         let engine = Scheduler::open(store, tool, defaults, |_| {})?;
         let adapter = Arc::new(Adapter {
             owner: Mutex::new(Owner {
-                engine,
+                engine: Some(engine),
                 history: HistoryStore::open(profile)?,
             }),
             tasks,
@@ -169,7 +183,7 @@ impl Desktop {
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     rx.recv_timeout(Duration::from_millis(35))
                 {
-                    if let Err(e) = a.lock()?.engine.tick() {
+                    if let Err(e) = a.lock()?.engine.as_mut().unwrap().tick() {
                         let _ = a.changes.send(Change::Fault(e.to_string()));
                         return Err(e.into());
                     }
@@ -251,6 +265,8 @@ impl Desktop {
         tokio::task::spawn_blocking(move || -> Result<()> {
             a.lock()?
                 .engine
+                .as_mut()
+                .unwrap()
                 .configure(s, |store, s| store.configure(s, active, ext.as_deref()))?;
             Ok(())
         })
@@ -268,7 +284,16 @@ impl Desktop {
             .take()
             .map(|t| t.join().map_err(|_| anyhow::anyhow!("scheduler panicked")))
             .transpose()?;
-        self.adapter.lock()?.engine.shutdown()?;
+        // Retired HTTP/WS tasks and UI futures can still hold an Arc<Adapter>.
+        // Fence those handles and release the lease before reporting shutdown.
+        let mut owner = self
+            .adapter
+            .owner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("scheduler unavailable"))?;
+        if let Some(mut engine) = owner.engine.take() {
+            engine.shutdown()?;
+        }
         tick.transpose()?;
         Ok(())
     }

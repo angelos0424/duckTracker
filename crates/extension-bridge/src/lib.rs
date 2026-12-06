@@ -31,6 +31,7 @@ struct Context {
     authority: String,
     origin: String,
     sockets: Arc<Semaphore>,
+    operations: Arc<Semaphore>,
 }
 impl Context {
     fn auth(&self) -> MutexGuard<'_, Auth> {
@@ -96,6 +97,7 @@ impl Bridge {
             },
             origin: format!("chrome-extension://{extension_id}"),
             sockets: Arc::new(Semaphore::new(4)),
+            operations: Arc::new(Semaphore::new(8)),
         });
         let router = Router::new()
             .route("/pair", post(pair))
@@ -204,25 +206,45 @@ struct Start {
     url: String,
     url_id: ContentId,
 }
+// The production adapter does synchronous SQLite commits and child-group teardown.
+// Bound work off the async runtime. Authorize at execution (not before queuing),
+// holding the credential guard through the effect exactly as on the synchronous path.
+async fn operation<T: Send + 'static>(
+    c: Arc<Context>,
+    h: HeaderMap,
+    run: impl FnOnce(&dyn Backend) -> Http<T> + Send + 'static,
+) -> Http<Json<T>> {
+    let permit = c
+        .operations
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _guard = c.authorized(&h)?;
+        run(c.backend.as_ref()).map(Json)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
 async fn download(State(c): Ctx, h: HeaderMap, Json(d): Json<Start>) -> Http<Json<Task>> {
-    let _guard = c.authorized(&h)?;
-    let d = Download::parse(&d.url, d.url_id).ok_or(StatusCode::BAD_REQUEST)?;
-    Ok(Json(c.backend.start(d)?))
+    operation(c, h, move |backend| {
+        let d = Download::parse(&d.url, d.url_id).ok_or(StatusCode::BAD_REQUEST)?;
+        Ok(backend.start(d)?)
+    })
+    .await
 }
 async fn current(State(c): Ctx, h: HeaderMap) -> Http<Json<Vec<Task>>> {
-    let _guard = c.authorized(&h)?;
-    Ok(Json(c.backend.current()?))
+    operation(c, h, |backend| Ok(backend.current()?)).await
 }
 async fn current_post(c: Ctx, h: HeaderMap, Json(_): Json<Empty>) -> Http<Json<Vec<Task>>> {
     current(c, h).await
 }
 async fn stop(State(c): Ctx, h: HeaderMap, Json(at): Json<Attempt>) -> Http<Json<Task>> {
-    let _guard = c.authorized(&h)?;
-    Ok(Json(c.backend.stop(at)?))
+    operation(c, h, move |backend| Ok(backend.stop(at)?)).await
 }
 async fn retry(State(c): Ctx, h: HeaderMap, Json(at): Json<Attempt>) -> Http<Json<Task>> {
-    let _guard = c.authorized(&h)?;
-    Ok(Json(c.backend.retry(at)?))
+    operation(c, h, move |backend| Ok(backend.retry(at)?)).await
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -231,9 +253,11 @@ struct Mark {
     marked: bool,
 }
 async fn mark(State(c): Ctx, h: HeaderMap, Json(m): Json<Mark>) -> Http<Json<Value>> {
-    let _guard = c.authorized(&h)?;
-    c.backend.mark(m.url_id, m.marked)?;
-    Ok(Json(json!({"ok":true})))
+    operation(c, h, move |backend| {
+        backend.mark(m.url_id, m.marked)?;
+        Ok(json!({"ok":true}))
+    })
+    .await
 }
 async fn events(State(c): Ctx, h: HeaderMap, ws: WebSocketUpgrade) -> Http<Response> {
     let p = one(&h, "sec-websocket-protocol").ok_or(StatusCode::UNAUTHORIZED)?;

@@ -57,6 +57,7 @@ pub enum Change {
         row: u64,
         percent: u8,
         title: String,
+        title_changed: bool,
     },
 }
 
@@ -97,12 +98,35 @@ impl SqlStore {
         })
     }
     fn read_legacy(&self, clause: &str, key: &dyn rusqlite::ToSql) -> Result<Option<Job>> {
-        let row=self.h.db.query_row(&format!("SELECT d.id,d.url,d.url_id,d.status,d.progress,j.receipt FROM downloads d LEFT JOIN engine_jobs j ON j.row_id=d.id WHERE {clause} AND d.status IN ('failed','completed','cancelled')"),[key],|r|Ok((read_u64(r,0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,HistoryStatus::read(r,3)?,r.get::<_,Option<f64>>(4)?,r.get::<_,Option<String>>(5)?))).optional()?;
+        let sql = format!(
+            "SELECT d.id,d.url,d.url_id,d.status,d.progress,j.receipt
+            FROM downloads d LEFT JOIN engine_jobs j ON j.row_id=d.id
+            WHERE {clause} AND d.status IN ('failed','completed','cancelled')"
+        );
+        let row = self
+            .h
+            .db
+            .query_row(&sql, [key], |r| {
+                Ok((
+                    read_u64(r, 0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    HistoryStatus::read(r, 3)?,
+                    r.get::<_, Option<f64>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .optional()?;
         let Some((row, url, id, status, percent, receipt)) = row else {
             return Ok(None);
         };
         if let Some(receipt) = receipt {
-            return Ok(Some(serde_json::from_str(&receipt)?));
+            let j: Job = serde_json::from_str(&receipt)?;
+            ensure!(
+                j.attempt.row == row && j.source.id() == id && projected(j.status) == status,
+                "inconsistent terminal receipt"
+            );
+            return Ok(Some(j));
         }
         let source = Source::parse(&url)?;
         ensure!(source.id() == id, "legacy identity mismatch");
@@ -152,30 +176,59 @@ impl SqlStore {
         let status = projected(j.status);
         let generation = i64::try_from(j.attempt.generation)?;
         let tx = self.h.db.transaction()?;
-        let old:Option<(String,String,Option<i64>,Option<u32>,Option<u32>)>=tx.query_row("SELECT d.url_id,d.status,e.generation,e.public_attempt,e.revision FROM downloads d LEFT JOIN engine_jobs e ON e.row_id=d.id WHERE d.id=?",[row],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        struct Prior {
+            id: String,
+            state: String,
+            generation: Option<i64>,
+            attempt: Option<u32>,
+            revision: Option<u32>,
+            title: Option<String>,
+        }
+        let old = tx
+            .query_row(
+                "SELECT d.url_id,d.status,e.generation,e.public_attempt,e.revision,d.title
+             FROM downloads d LEFT JOIN engine_jobs e ON e.row_id=d.id WHERE d.id=?",
+                [row],
+                |r| {
+                    Ok(Prior {
+                        id: r.get(0)?,
+                        state: r.get(1)?,
+                        generation: r.get(2)?,
+                        attempt: r.get(3)?,
+                        revision: r.get(4)?,
+                        title: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
         ensure!(
-            old.as_ref().is_none_or(|o| o.0 == j.source.id()),
+            old.as_ref().is_none_or(|o| o.id == j.source.id()),
             "row identity changed"
         );
-        if old.as_ref().is_some_and(|o| o.1 == "check") {
+        if old.as_ref().is_some_and(|o| o.state == "check") {
             tx.execute("INSERT OR IGNORE INTO bridge_marks VALUES(?)", [row])?;
         }
-        let (attempt, revision) = match &old {
-            Some((_, _, Some(g), Some(a), Some(v))) if *g == generation => {
-                (*a, v.checked_add(1).context("revision exhausted")?)
-            }
-            _ => (
+        let same = old.as_ref().filter(|o| o.generation == Some(generation));
+        let (attempt, revision) = if let Some(o) = same {
+            (
+                o.attempt.context("missing attempt")?,
+                o.revision
+                    .and_then(|n| n.checked_add(1))
+                    .context("revision exhausted")?,
+            )
+        } else {
+            (
                 tx.query_row(
                     "UPDATE engine_clock SET value=value+1 WHERE singleton=1 RETURNING value",
                     [],
                     |r| r.get::<_, u32>(0),
                 )?,
                 1,
-            ),
+            )
         };
-        let progress_only = old.as_ref().is_some_and(|o| {
-            o.1 == "downloading" && j.status == Status::Downloading && o.2 == Some(generation)
-        });
+        let progress_only =
+            same.is_some_and(|o| o.state == "downloading" && j.status == Status::Downloading);
+        let title_changed = same.is_some_and(|o| o.title.as_deref().unwrap_or_default() != j.title);
         let task = public(j.source.id(), status, attempt, revision, j.progress)?;
         let path = j
             .files
@@ -199,6 +252,7 @@ impl SqlStore {
                 row: j.attempt.row,
                 percent: j.progress,
                 title: j.title.clone(),
+                title_changed,
             }
         } else {
             Change::Rows

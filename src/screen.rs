@@ -1,3 +1,4 @@
+mod settings;
 #[cfg(test)]
 mod tests;
 
@@ -53,6 +54,7 @@ pub(crate) enum Message {
     Save,
     Restore,
     Configured(Result<Option<u16>, String>),
+    CopyPairing,
     Approve,
     Revoke,
 }
@@ -82,7 +84,7 @@ pub(crate) struct App {
 }
 impl App {
     pub fn boot(profile: PathBuf) -> (Self, iced::Task<Message>) {
-        let mut app = Self::open(profile);
+        let mut app = Self::new(profile);
         match Desktop::open(
             &app.profile,
             &trusted_tool(),
@@ -109,17 +111,28 @@ impl App {
                 app.adapter = Some(a);
                 app.host = Some(Arc::new(Mutex::new(d)));
                 app.reload();
-                let startup = app.dispatch(Message::Restore);
+                let startup = if app.extension.is_empty() {
+                    iced::Task::none()
+                } else {
+                    app.dispatch(Message::Restore)
+                };
                 (app, startup)
             }
             Err(e) => {
+                app.reload();
                 app.notice = format!("Read-only history • Download services unavailable: {e:#}");
                 (app, iced::Task::none())
             }
         }
     }
+    #[cfg(test)]
     pub fn open(profile: PathBuf) -> Self {
-        let mut app = Self {
+        let mut app = Self::new(profile);
+        app.reload();
+        app
+    }
+    fn new(profile: PathBuf) -> Self {
+        Self {
             tab: Tab::Downloads,
             draft: default_settings(&profile),
             concurrency: "3".into(),
@@ -141,9 +154,7 @@ impl App {
             detail: None,
             confirmation: None,
             error: None,
-        };
-        app.reload();
-        app
+        }
     }
     fn reload(&mut self) {
         let result = (|| -> anyhow::Result<_> {
@@ -179,6 +190,14 @@ impl App {
     }
     pub fn dispatch(&mut self, message: Message) -> iced::Task<Message> {
         match message {
+            Message::CopyPairing => {
+                if let Some((code, t)) = &self.pairing
+                    && t.elapsed() < Duration::from_secs(120)
+                {
+                    return iced::clipboard::write(code.clone());
+                }
+                return iced::Task::none();
+            }
             Message::Paste => {
                 return iced::clipboard::read().map(|v| Message::Input(v.unwrap_or_default()));
             }
@@ -205,9 +224,10 @@ impl App {
                                 _ => unreachable!(),
                             };
                             Ok(format!(
-                                "{} • {:?} (attempt {})",
+                                "Request receipt: {} • {:?} at revision {} (attempt {})",
                                 t.url_id.as_str(),
                                 t.status,
+                                t.revision,
                                 t.attempt
                             ))
                         })
@@ -330,6 +350,7 @@ impl App {
             | Message::Save
             | Message::Submit
             | Message::Paste
+            | Message::CopyPairing
             | Message::Open(..)
             | Message::Stop(_)
             | Message::Retry(_) => return,
@@ -353,8 +374,9 @@ impl App {
                                 row,
                                 percent,
                                 title,
+                                title_changed,
                             }) => {
-                                if self.query.sort == Sort::Title {
+                                if title_changed && self.query.sort == Sort::Title {
                                     dirty = true;
                                 }
                                 if let Some(r) = self
@@ -436,12 +458,9 @@ impl App {
                 return;
             }
             Message::ConfirmDelete => {
-                if let (Some((id, key)), Some(store)) = (self.confirmation.take(), &self.store) {
-                    match self
-                        .adapter
-                        .as_ref()
-                        .map_or_else(|| store.delete_finished(id, &key), |a| a.delete(id, &key))
-                    {
+                if let (Some((id, key)), Some(adapter)) = (self.confirmation.take(), &self.adapter)
+                {
+                    match adapter.delete(id, &key) {
                         Ok(true) => {}
                         Ok(false) => {
                             self.reload();
@@ -483,16 +502,7 @@ impl App {
         if self.tab == Tab::Settings {
             return screen
                 .push(text("Settings").size(26))
-                .push(scrollable(column![
-                    text("Download folder"),text_input("Absolute path",self.draft.destination.to_str().unwrap_or("")).on_input(Message::Destination),
-                    text("Output filename"),text_input("Template",&self.draft.template).on_input(Message::Template),
-                    row![text("Quality"),pick_list([Quality::Best,Quality::P1080,Quality::P720,Quality::P480],Some(self.draft.quality),Message::Quality),text("Concurrent jobs"),text_input("1–10",&self.concurrency).width(70).on_input(Message::Concurrency)].align_y(Alignment::Center).spacing(8),rule::horizontal(1),
-                    text("Paired extension").size(21),text("Enter the ID from your installed extension. Leave blank to disable the listener."),
-                    text_input("Trusted Chrome extension ID",&self.extension).on_input(Message::Extension),
-                    row![text("Loopback port"),text_input("8080",&self.port).width(100).on_input(Message::Port),text(self.effective.map_or_else(||"Listener off".into(),|p|format!("Listening: http://127.0.0.1:{p}")))].spacing(8).align_y(Alignment::Center),
-                    row![button("Save settings").on_press_maybe((self.host.is_some()&&!self.configuring).then_some(Message::Save)),button("Default values").on_press(Message::Defaults),button("Pair extension").on_press_maybe((self.effective.is_some()&&!self.configuring).then_some(Message::Approve)),button("Revoke").on_press_maybe((self.effective.is_some()&&!self.configuring).then_some(Message::Revoke))].spacing(8),
-                    text(self.pairing.as_ref().map_or_else(String::new,|(code,_)|format!("One-time pairing code: {code} • valid for 2 minutes")))
-                ].spacing(8)))
+                .push(self.settings_panel())
                 .into();
         }
         let valid = Source::parse(self.url.trim()).ok();
@@ -693,7 +703,7 @@ impl App {
                 }
                 details = details.push(actions);
             }
-            if !r.status.active() && (self.adapter.is_some() || cfg!(test)) {
+            if !r.status.active() && self.adapter.is_some() {
                 details = details
                     .push(button("Delete from history…").on_press(Message::RequestDelete(r.id)));
             }

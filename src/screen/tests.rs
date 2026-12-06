@@ -61,7 +61,7 @@ fn confirm_is_identity_guarded_cancel_is_read_only_and_last_page_clamps() -> any
     for i in 0..6 {
         writer.mark_checked(&format!("c{i}"), "u")?;
     }
-    let mut app = App::open(dir.path().into());
+    let (mut app, _) = App::boot(dir.path().into());
     app.update(Message::Size(5));
     app.update(Message::Next);
     let r = app.page.as_ref().unwrap().rows[0].clone();

@@ -1,6 +1,6 @@
 # Paired extension bridge
 
-An opt-in library for the desktop host, not another downloader. Importing it does not start a server. The standalone example uses an in-memory adapter with no DB, child processes or media access. The root iced executable is not wired to this crate yet.
+An opt-in library for the desktop host, not another downloader. Importing it does not start a server. The standalone example uses an in-memory adapter with no DB, child processes or media access. The root iced application uses the SQLite-backed production adapter documented in `../../docs/desktop-integration.md`; the example remains transport-only.
 
 ## Desktop integration
 

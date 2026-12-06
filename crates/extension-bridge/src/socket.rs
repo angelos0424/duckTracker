@@ -62,7 +62,12 @@ pub(super) async fn run(mut s: WebSocket, c: Arc<Context>, mut epoch: watch::Rec
         let value = tokio::select! {biased;
             _=epoch.changed()=>break,
             msg=s.recv()=>match msg {
-                Some(Ok(Message::Text(text))) => match reply(&c,&epoch,&text) {Some(v)=>v,None=>break},
+                Some(Ok(Message::Text(text))) => {
+                    let ctx=c.clone();let expected=epoch.clone();
+                    match tokio::task::spawn_blocking(move||reply(&ctx,&expected,&text)).await {
+                        Ok(Some(v))=>v,_=>break,
+                    }
+                },
                 Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue, _=>break},
             event=changes.recv()=>match event {Ok(t)=>json!({"type":"download-status","payload":t}),Err(_)=>break},
         };
