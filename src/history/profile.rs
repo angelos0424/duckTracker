@@ -14,6 +14,7 @@ use tempfile::NamedTempFile;
 
 const V1: &str = include_str!("v1.sql");
 const V2: &str = include_str!("v2.sql");
+pub(super) const PRIVATE: &str = include_str!("private.sql");
 const APP_ID: i32 = 0x44544853; // DTHS; never stamp a source DB.
 pub const DB_NAME: &str = "history.sqlite3";
 
@@ -97,7 +98,7 @@ fn schema(db: &Connection) -> Result<BTreeMap<String, Vec<String>>> {
     Ok(result)
 }
 
-fn validate_schema(db: &Connection) -> Result<i32> {
+fn validate_schema(db: &Connection, private: bool) -> Result<i32> {
     let actual = schema(db)?;
     let version = if actual.contains_key("settings") {
         2
@@ -113,6 +114,16 @@ fn validate_schema(db: &Connection) -> Result<i32> {
         {
             let name = &tokens(ddl)[2];
             expected.insert(name.clone(), definition(name, ddl));
+        }
+    }
+    if private && actual.contains_key("engine_jobs") {
+        for ddl in PRIVATE
+            .split(';')
+            .map(str::trim)
+            .filter(|s| s.starts_with("CREATE "))
+        {
+            let name = tokens(ddl)[2].clone();
+            expected.insert(name.clone(), definition(&name, ddl));
         }
     }
     ensure!(
@@ -152,7 +163,10 @@ impl HistoryStore {
         drop(probe);
         let db = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         check_owner(&db)?;
-        ensure!(validate_schema(&db)? == 2, "Unsupported profile version");
+        ensure!(
+            validate_schema(&db, true)? == 2,
+            "Unsupported profile version"
+        );
         Ok(Self { db })
     }
 
@@ -197,7 +211,7 @@ fn initialize(profile: &Path, source: Option<&Path>) -> Result<()> {
                 tx.query_row("PRAGMA application_id", [], |r| r.get::<_, i32>(0))? == 0,
                 "Not an Electron DB"
             );
-            let version = validate_schema(&tx)?;
+            let version = validate_schema(&tx, false)?;
             let check: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
             ensure!(check == "ok", "SQLite integrity check failed: {check}");
             // Reject unreadable records before publishing, not on a later page.

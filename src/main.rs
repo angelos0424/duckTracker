@@ -43,7 +43,7 @@ fn main() -> Result<()> {
         Some(p) => p,
         None => default_profile()?,
     };
-    iced::application(move || App::open(dir.clone()), App::update, App::view)
+    iced::application(move || App::boot(dir.clone()), App::dispatch, App::view)
         .title("duckTracker")
         .subscription(App::subscription)
         .window(window::Settings {

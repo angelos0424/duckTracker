@@ -93,11 +93,16 @@ export class Observer {
 
       if (!url) return;
 
-      const list = url.indexOf('&list=') > 0
+      const link = new URL(url);
+      if (link.origin !== 'https://www.youtube.com') return;
+      const list = link.pathname === '/playlist' || (link.pathname === '/watch'
+        && link.searchParams.has('list') && (els.type === ElementTypes.PLAYLIST
+          || el.closest('yt-lockup-view-model') !== null));
       const shorts = url.indexOf('/shorts/') > 0;
       els.type = isVideoPlayer ? els.type : list ? ElementTypes.PLAYLIST : shorts ? ElementTypes.SHORTS : ElementTypes.VIDEO;
-      els.url = url;
       els.urlId = this.extractUrlId(url, els.type);
+      els.url = els.type === ElementTypes.PLAYLIST && els.urlId
+        ? `https://www.youtube.com/playlist?list=${encodeURIComponent(els.urlId)}` : url;
 
       return els;
     } catch (e) {

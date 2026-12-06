@@ -1,5 +1,6 @@
 //! Electron-compatible history in a private, independently owned SQLite profile.
 mod profile;
+pub(crate) mod scheduler;
 mod writes;
 pub use profile::{DB_NAME, default_profile};
 pub use writes::{Admission, Outcome};

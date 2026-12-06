@@ -146,6 +146,19 @@ impl<S: Store> Engine<S> {
             }
             jobs.insert(row, j);
         }
+        // A recovery can itself turn an active row into a paged terminal.
+        if store.pages_terminals() {
+            jobs.retain(|_, j| {
+                let keep = !matches!(
+                    j.status,
+                    Status::Completed | Status::Failed | Status::Cancelled
+                );
+                if !keep {
+                    by_source.remove(j.source.id());
+                }
+                keep
+            });
+        }
         // Validate *all* receipts before changing any of them.
         for j in &recover {
             store.save(j)?;
@@ -197,7 +210,17 @@ impl<S: Store> Engine<S> {
         } else {
             self.waiting.remove(&row);
         }
-        self.jobs.insert(row, j.clone());
+        if self.store.pages_terminals()
+            && matches!(
+                j.status,
+                Status::Completed | Status::Failed | Status::Cancelled
+            )
+        {
+            self.jobs.remove(&row);
+            self.by_source.remove(j.source.id());
+        } else {
+            self.jobs.insert(row, j.clone());
+        }
         (self.notify)(Event::Changed(j));
         Ok(())
     }
@@ -215,6 +238,15 @@ impl<S: Store> Engine<S> {
             }
             return Ok(Receipt {
                 job: job.clone(),
+                existing: true,
+            });
+        }
+        if let Some(job) = self.store.terminal_by_id(src.id())? {
+            if job.source != src {
+                return Err(Error::IdMismatch);
+            }
+            return Ok(Receipt {
+                job,
                 existing: true,
             });
         }
@@ -240,7 +272,13 @@ impl<S: Store> Engine<S> {
     }
     pub fn retry(&mut self, a: Attempt) -> Result<Attempt, Error> {
         self.ready()?;
-        let j = self.current(a)?;
+        let j = match self.jobs.get(&a.row) {
+            Some(j) => j.clone(),
+            None => self.store.terminal_by_row(a.row)?.ok_or(Error::Stale)?,
+        };
+        if j.attempt != a {
+            return Err(Error::Stale);
+        }
         if !matches!(j.status, Status::Failed | Status::Cancelled) {
             return Err(Error::State);
         }
@@ -249,7 +287,9 @@ impl<S: Store> Engine<S> {
         }
         let next = j.next_attempt()?;
         let token = next.attempt;
+        let id = next.source.id().to_owned();
         self.save(next)?;
+        self.by_source.insert(id, token.row);
         Ok(token)
     }
     pub fn apply_settings(&mut self, s: Settings) -> Result<(), Error> {
@@ -262,6 +302,19 @@ impl<S: Store> Engine<S> {
             }
             self.settings = s;
         }
+        Ok(())
+    }
+    /// Embedders may need to persist transport preferences in the same commit.
+    /// The closure is invoked only after validation, before changing effective values.
+    pub fn configure(
+        &mut self,
+        s: Settings,
+        persist: impl FnOnce(&mut S, &Settings) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.ready()?;
+        s.validate()?;
+        persist(&mut self.store, &s)?;
+        self.settings = s;
         Ok(())
     }
     pub fn cancel(&mut self, a: Attempt) -> Result<(), Error> {

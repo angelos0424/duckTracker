@@ -122,6 +122,16 @@ pub enum Quality {
     P720,
     P480,
 }
+impl std::fmt::Display for Quality {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Best => "Best",
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+            Self::P480 => "480p",
+        })
+    }
+}
 impl Quality {
     pub fn format(self) -> String {
         let height = match self { Self::Best => return "bv*[height>=1080][ext=webm]+ba*[ext=webm]/bv*[height>=720][ext=webm]+ba*[ext=webm]/bv*[ext=mp4]+ba*[ext=m4a]/bv*[ext=mp4]+ba*[ext=aac]/best".into(), Self::P1080=>1080, Self::P720=>720, Self::P480=>480 };

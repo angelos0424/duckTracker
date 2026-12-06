@@ -49,7 +49,7 @@ impl Download {
         let base = match (u.host_str()?, u.path()) {
             ("youtu.be", p) if p.strip_prefix('/') == Some(key) => "watch?v=",
             ("www.youtube.com" | "youtube.com" | "m.youtube.com", p) => match p {
-                "/playlist" | "/watch" if query_matches("list") => "playlist?list=",
+                "/playlist" if query_matches("list") => "playlist?list=",
                 "/watch" if query_matches("v") => "watch?v=",
                 p if p.strip_prefix("/shorts/") == Some(key)
                     || p.strip_prefix("/embed/") == Some(key) =>

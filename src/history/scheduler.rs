@@ -1,0 +1,416 @@
+//! The scheduler lease, engine receipt, public clock and the Downloads projection
+//! share one private profile. No executable path or bearer token comes from SQLite.
+use super::{HistoryStore, Status as HistoryStatus};
+use anyhow::{Context, Result, ensure};
+use ducktracker_download_engine::{Engine, Error, Job, Quality, Settings, Source, Status, Store};
+use extension_bridge::{ContentId, Task};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::{
+    fs::{File, OpenOptions},
+    path::Path,
+};
+use tokio::sync::broadcast;
+
+fn read_u64(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<u64> {
+    let v: i64 = r.get(i)?;
+    u64::try_from(v).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(i, v))
+}
+fn invalid(_: impl std::fmt::Display) -> Error {
+    Error::InvalidStore
+}
+fn projected(s: Status) -> HistoryStatus {
+    match s {
+        Status::Queued => HistoryStatus::Queued,
+        Status::Launching | Status::Pending => HistoryStatus::Pending,
+        Status::Downloading | Status::Cancelling | Status::Finalizing => HistoryStatus::Downloading,
+        Status::Completed => HistoryStatus::Completed,
+        Status::Failed => HistoryStatus::Failed,
+        Status::Cancelled => HistoryStatus::Cancelled,
+    }
+}
+fn public(id: &str, s: HistoryStatus, attempt: u32, revision: u32, percent: u8) -> Result<Task> {
+    use extension_bridge::Status as S;
+    let status = match s {
+        HistoryStatus::Check => anyhow::bail!("not a task"),
+        HistoryStatus::Completed => S::Completed,
+        HistoryStatus::Failed => S::Failed,
+        HistoryStatus::Cancelled => S::Cancelled,
+        HistoryStatus::Downloading => S::Downloading,
+        HistoryStatus::Pending => S::Pending,
+        HistoryStatus::Queued => S::Queued,
+    };
+    Ok(Task {
+        url_id: ContentId::parse(id).context("invalid ID")?,
+        status,
+        attempt,
+        revision,
+        percent,
+        error: (s == HistoryStatus::Failed).then(|| "Download failed. See desktop details.".into()),
+    })
+}
+#[derive(Clone, Debug)]
+pub enum Change {
+    Fault(String),
+    Rows,
+    Progress {
+        row: u64,
+        percent: u8,
+        title: String,
+    },
+}
+
+pub(crate) struct SqlStore {
+    h: HistoryStore,
+    _lease: File,
+    tasks: broadcast::Sender<Task>,
+    changes: broadcast::Sender<Change>,
+    defaults: Settings,
+}
+impl SqlStore {
+    pub fn open(
+        dir: &Path,
+        defaults: Settings,
+        tasks: broadcast::Sender<Task>,
+        changes: broadcast::Sender<Change>,
+    ) -> Result<Self> {
+        let mut h = HistoryStore::open(dir)?;
+        let lease = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("owner.lock"))?;
+        lease
+            .try_lock()
+            .context("This profile already has an owner, or cannot be locked")?;
+        if !h.db.table_exists(None, "engine_jobs")? {
+            let tx = h.db.transaction()?;
+            tx.execute_batch(super::profile::PRIVATE)?;
+            tx.commit()?;
+        }
+        Ok(Self {
+            h,
+            _lease: lease,
+            tasks,
+            changes,
+            defaults,
+        })
+    }
+    fn read_legacy(&self, clause: &str, key: &dyn rusqlite::ToSql) -> Result<Option<Job>> {
+        let row=self.h.db.query_row(&format!("SELECT d.id,d.url,d.url_id,d.status,d.progress,j.receipt FROM downloads d LEFT JOIN engine_jobs j ON j.row_id=d.id WHERE {clause} AND d.status IN ('failed','completed','cancelled')"),[key],|r|Ok((read_u64(r,0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,HistoryStatus::read(r,3)?,r.get::<_,Option<f64>>(4)?,r.get::<_,Option<String>>(5)?))).optional()?;
+        let Some((row, url, id, status, percent, receipt)) = row else {
+            return Ok(None);
+        };
+        if let Some(receipt) = receipt {
+            return Ok(Some(serde_json::from_str(&receipt)?));
+        }
+        let source = Source::parse(&url)?;
+        ensure!(source.id() == id, "legacy identity mismatch");
+        let mut j = Job::queued(row, source);
+        j.status = match status {
+            HistoryStatus::Completed => Status::Completed,
+            HistoryStatus::Cancelled => Status::Cancelled,
+            _ => Status::Failed,
+        };
+        j.progress = percent.unwrap_or_default().clamp(0., 100.) as u8;
+        Ok(Some(j))
+    }
+    pub fn configure(
+        &mut self,
+        s: &Settings,
+        port: u16,
+        extension: Option<&str>,
+    ) -> Result<(), Error> {
+        let mut v = preferences(&self.h.db).map_err(invalid)?;
+        v["httpPort"] = json!(port);
+        v["wsPort"] = json!(port);
+        let tx = self.h.db.transaction().map_err(invalid)?;
+        Self::persist(&tx, s, v)?;
+        if let Some(id) = extension {
+            tx.execute("INSERT OR REPLACE INTO bridge_config VALUES(1,?)", [id])
+        } else {
+            tx.execute("DELETE FROM bridge_config", [])
+        }
+        .map_err(invalid)?;
+        tx.commit().map_err(invalid)
+    }
+    fn persist(db: &Connection, s: &Settings, mut v: Value) -> Result<(), Error> {
+        v["downloadPath"] = json!(s.destination);
+        v["outputTemplate"] = json!(s.template);
+        v["maxConcurrentDownloads"] = json!(s.concurrency);
+        v["videoQuality"] = json!(match s.quality {
+            Quality::Best => "best",
+            Quality::P1080 => "1080p",
+            Quality::P720 => "720p",
+            Quality::P480 => "480p",
+        });
+        db.execute("INSERT INTO settings(key,value) VALUES('app_settings',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP",[v.to_string()]).map_err(invalid)?;
+        Ok(())
+    }
+    fn save_job(&mut self, j: &Job) -> Result<()> {
+        let row = i64::try_from(j.attempt.row)?;
+        let status = projected(j.status);
+        let generation = i64::try_from(j.attempt.generation)?;
+        let tx = self.h.db.transaction()?;
+        let old:Option<(String,String,Option<i64>,Option<u32>,Option<u32>)>=tx.query_row("SELECT d.url_id,d.status,e.generation,e.public_attempt,e.revision FROM downloads d LEFT JOIN engine_jobs e ON e.row_id=d.id WHERE d.id=?",[row],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        ensure!(
+            old.as_ref().is_none_or(|o| o.0 == j.source.id()),
+            "row identity changed"
+        );
+        if old.as_ref().is_some_and(|o| o.1 == "check") {
+            tx.execute("INSERT OR IGNORE INTO bridge_marks VALUES(?)", [row])?;
+        }
+        let (attempt, revision) = match &old {
+            Some((_, _, Some(g), Some(a), Some(v))) if *g == generation => {
+                (*a, v.checked_add(1).context("revision exhausted")?)
+            }
+            _ => (
+                tx.query_row(
+                    "UPDATE engine_clock SET value=value+1 WHERE singleton=1 RETURNING value",
+                    [],
+                    |r| r.get::<_, u32>(0),
+                )?,
+                1,
+            ),
+        };
+        let progress_only = old.as_ref().is_some_and(|o| {
+            o.1 == "downloading" && j.status == Status::Downloading && o.2 == Some(generation)
+        });
+        let task = public(j.source.id(), status, attempt, revision, j.progress)?;
+        let path = j
+            .files
+            .first()
+            .map(|a| a.path.to_str().context("non-UTF8 output path"))
+            .transpose()?;
+        let bytes = j
+            .files
+            .iter()
+            .try_fold(0i64, |a, f| a.checked_add(i64::try_from(f.bytes).ok()?))
+            .context("output size overflow")?;
+        tx.execute("INSERT INTO downloads(id,url_id,url,status,title,progress,start_time,end_time,file_path,file_size,error_message)
+            VALUES(?1,?2,?3,?4,NULLIF(?5,''),?6,coalesce(strftime('%Y-%m-%dT%H:%M:%fZ',?7/1000.0,'unixepoch'),strftime('%Y-%m-%dT%H:%M:%fZ','now')),strftime('%Y-%m-%dT%H:%M:%fZ',?8/1000.0,'unixepoch'),?9,?10,?11)
+            ON CONFLICT(id) DO UPDATE SET url=excluded.url,status=excluded.status,title=excluded.title,progress=excluded.progress,start_time=excluded.start_time,end_time=excluded.end_time,file_path=excluded.file_path,file_size=excluded.file_size,error_message=excluded.error_message",
+            params![row,j.source.id(),j.source.canonical_url(),status.key(),j.title,j.progress,j.started_ms.map(i64::try_from).transpose()?,j.ended_ms.map(i64::try_from).transpose()?,path,bytes,j.failure.as_ref().map(ToString::to_string)])?;
+        tx.execute("INSERT INTO engine_jobs(row_id,receipt,generation,public_attempt,revision) VALUES(?,?,?,?,?) ON CONFLICT(row_id) DO UPDATE SET receipt=excluded.receipt,generation=excluded.generation,public_attempt=excluded.public_attempt,revision=excluded.revision",params![row,serde_json::to_string(j)?,generation,attempt,revision])?;
+        tx.commit()?;
+        let _ = self.tasks.send(task);
+        let _ = self.changes.send(if progress_only {
+            Change::Progress {
+                row: j.attempt.row,
+                percent: j.progress,
+                title: j.title.clone(),
+            }
+        } else {
+            Change::Rows
+        });
+        Ok(())
+    }
+}
+impl Store for SqlStore {
+    fn pages_terminals(&self) -> bool {
+        true
+    }
+    fn terminal_by_id(&self, key: &str) -> Result<Option<Job>, Error> {
+        self.read_legacy("d.url_id=?", &key).map_err(invalid)
+    }
+    fn terminal_by_row(&self, key: u64) -> Result<Option<Job>, Error> {
+        self.read_legacy("d.id=?", &i64::try_from(key).map_err(invalid)?)
+            .map_err(invalid)
+    }
+    fn load(&mut self) -> Result<Vec<Job>, Error> {
+        // Indexed active set only. Imported unfinished rows have no Rust process
+        // receipt: recover valid waiting work; never guess ownership of a running child.
+        let mut st=self.h.db.prepare("SELECT d.id,d.url,d.url_id,d.status,e.receipt FROM downloads d LEFT JOIN engine_jobs e ON e.row_id=d.id WHERE d.status IN ('queued','pending','downloading')").map_err(invalid)?;
+        let mut jobs = vec![];
+        let mut rows = st.query([]).map_err(invalid)?;
+        while let Some(r) = rows.next().map_err(invalid)? {
+            let row = read_u64(r, 0).map_err(invalid)?;
+            let id = r.get::<_, String>(2).map_err(invalid)?;
+            let status = r.get::<_, String>(3).map_err(invalid)?;
+            let j = if let Some(json) = r.get::<_, Option<String>>(4).map_err(invalid)? {
+                let j: Job = serde_json::from_str(&json).map_err(invalid)?;
+                if j.attempt.row != row
+                    || j.source.id() != id
+                    || projected(j.status).key() != status
+                {
+                    return Err(Error::InvalidStore);
+                }
+                j
+            } else {
+                let Ok(src) = Source::parse(&r.get::<_, String>(1).map_err(invalid)?) else {
+                    continue;
+                };
+                if src.id() != id || status == "downloading" {
+                    continue;
+                }
+                let mut j = Job::queued(row, src);
+                j.status = Status::Pending;
+                j
+            };
+            jobs.push(j);
+        }
+        Ok(jobs)
+    }
+    fn allocate_row(&mut self, src: &Source, _suggested: u64) -> Result<u64, Error> {
+        let old = self
+            .h
+            .db
+            .query_row(
+                "SELECT id,status FROM downloads WHERE url_id=?",
+                [src.id()],
+                |r| Ok((read_u64(r, 0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(invalid)?;
+        match old {
+            Some((id, s)) if s == "check" => Ok(id),
+            Some(_) => Err(Error::State),
+            None => self
+                .h
+                .db
+                .query_row(
+                    "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='downloads'),0)+1",
+                    [],
+                    |r| read_u64(r, 0),
+                )
+                .map_err(invalid),
+        }
+    }
+    fn save(&mut self, j: &Job) -> Result<(), Error> {
+        self.save_job(j).map_err(invalid)
+    }
+    fn load_settings(&mut self) -> Result<Option<Settings>, Error> {
+        let v = preferences(&self.h.db).map_err(invalid)?;
+        let mut s = self.defaults.clone();
+        if let Some(path) = v.get("downloadPath") {
+            s.destination = path
+                .as_str()
+                .ok_or(Error::Settings("invalid download path"))?
+                .into()
+        }
+        if let Some(t) = v.get("outputTemplate") {
+            s.template = t
+                .as_str()
+                .ok_or(Error::Settings("invalid template"))?
+                .into()
+        }
+        if let Some(n) = v.get("maxConcurrentDownloads") {
+            s.concurrency = n
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(Error::Settings("invalid concurrency"))?
+        }
+        if let Some(q) = v.get("videoQuality") {
+            s.quality = match q.as_str() {
+                Some("best") => Quality::Best,
+                Some("1080p") => Quality::P1080,
+                Some("720p") => Quality::P720,
+                Some("480p") => Quality::P480,
+                _ => return Err(Error::Settings("invalid quality")),
+            }
+        }
+        Ok(Some(s))
+    }
+    fn save_settings(&mut self, s: &Settings) -> Result<(), Error> {
+        Self::persist(&self.h.db, s, preferences(&self.h.db).map_err(invalid)?)
+    }
+}
+fn preferences(db: &Connection) -> Result<Value> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value FROM settings WHERE key='app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let v = raw
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?
+        .unwrap_or_else(|| json!({}));
+    ensure!(v.is_object(), "invalid app settings");
+    Ok(v)
+}
+pub(crate) type Scheduler = Engine<SqlStore>;
+impl HistoryStore {
+    pub(crate) fn published_media(&self, row: i64) -> Result<Option<std::path::PathBuf>> {
+        let raw=self.db.query_row("SELECT receipt FROM engine_jobs JOIN downloads ON id=row_id WHERE row_id=? AND status='completed'",[row],|r|r.get::<_,String>(0)).optional()?;
+        let Some(raw) = raw else { return Ok(None) };
+        let job: Job = serde_json::from_str(&raw)?;
+        Ok(job.files.first().map(|a| a.path.clone()))
+    }
+    pub(crate) fn trusted_extension(&self) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT extension_id FROM bridge_config WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    pub(crate) fn port(&self) -> Result<u16> {
+        let v = preferences(&self.db)?;
+        match v.get("httpPort") {
+            None => Ok(8080),
+            Some(v) => Ok(u16::try_from(v.as_u64().context("invalid port")?)?),
+        }
+    }
+    pub(crate) fn task(
+        &self,
+        id: &str,
+    ) -> Result<Option<(Task, ducktracker_download_engine::Attempt)>> {
+        self.db.query_row("SELECT d.id,d.status,d.progress,coalesce(e.generation,1),coalesce(e.public_attempt,1),coalesce(e.revision,1) FROM downloads d LEFT JOIN engine_jobs e ON e.row_id=d.id WHERE d.url_id=? AND d.status!='check'",[id],|r|Ok((read_u64(r,0)?,HistoryStatus::read(r,1)?,r.get::<_,Option<f64>>(2)?,read_u64(r,3)?,r.get(4)?,r.get(5)?))).optional()?.map(|(row,status,p,generation,a,v)| Ok((public(id,status,a,v,p.unwrap_or_default().clamp(0.,100.) as u8)?,ducktracker_download_engine::Attempt{row,generation}))).transpose()
+    }
+    pub(crate) fn current_tasks(&self) -> Result<Vec<Task>> {
+        // No legacy history rows, paths, receipts, titles, or process metadata.
+        let mut stmt=self.db.prepare("SELECT d.url_id,d.status,d.progress,e.public_attempt,e.revision FROM engine_jobs e JOIN downloads d ON d.id=e.row_id ORDER BY e.row_id")?;
+        let mut rows = stmt.query([])?;
+        let mut out = vec![];
+        while let Some(r) = rows.next()? {
+            out.push(public(
+                &r.get::<_, String>(0)?,
+                HistoryStatus::read(r, 1)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(2)?,
+            )?)
+        }
+        Ok(out)
+    }
+    pub(crate) fn marks(&mut self, ids: &[ContentId], marked: bool) -> Result<bool> {
+        let tx = self.db.transaction()?;
+        let mut changed = false;
+        for id in ids {
+            let id = id.as_str();
+            if marked {
+                let url = if id.len() == 11 {
+                    Source::Video(id.into())
+                } else {
+                    Source::Playlist(id.into())
+                }
+                .canonical_url();
+                changed|=tx.execute("INSERT INTO downloads(url_id,url,status,start_time,end_time) VALUES(?,?,'check',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) ON CONFLICT(url_id) DO NOTHING",params![id,url])?!=0;
+                changed |= tx.execute(
+                    "INSERT OR IGNORE INTO bridge_marks SELECT id FROM downloads WHERE url_id=?",
+                    [id],
+                )? != 0;
+            } else {
+                changed|=tx.execute("DELETE FROM bridge_marks WHERE row_id=(SELECT id FROM downloads WHERE url_id=?)",[id])?!=0;
+                changed |= tx.execute(
+                    "DELETE FROM downloads WHERE url_id=? AND status='check'",
+                    [id],
+                )? != 0;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+    pub(crate) fn badges(&self, after: &str, limit: usize) -> Result<Vec<ContentId>> {
+        let mut st=self.db.prepare("SELECT url_id FROM downloads d WHERE url_id>? AND length(url_id) BETWEEN 1 AND 128 AND url_id NOT GLOB '*[^A-Za-z0-9_-]*' AND (status IN ('check','completed') OR EXISTS(SELECT 1 FROM bridge_marks m WHERE m.row_id=d.id)) ORDER BY url_id LIMIT ?")?;
+        st.query_map(params![after, i64::try_from(limit)?], |r| {
+            r.get::<_, String>(0)
+        })?
+        .map(|v| ContentId::parse(&v?).context("invalid stored content ID"))
+        .collect()
+    }
+}

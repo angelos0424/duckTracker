@@ -16,6 +16,17 @@ pub trait Store {
     fn allocate_row(&mut self, _source: &crate::Source, suggested: u64) -> Result<u64, Error> {
         Ok(suggested)
     }
+    /// Indexed stores load only recoverable work at startup. Terminal rows remain
+    /// authoritative on disk and are fetched individually for duplicate/retry.
+    fn pages_terminals(&self) -> bool {
+        false
+    }
+    fn terminal_by_id(&self, _id: &str) -> Result<Option<Job>, Error> {
+        Ok(None)
+    }
+    fn terminal_by_row(&self, _row: u64) -> Result<Option<Job>, Error> {
+        Ok(None)
+    }
     fn save(&mut self, job: &Job) -> Result<(), Error>;
     fn load_settings(&mut self) -> Result<Option<Settings>, Error>;
     fn save_settings(&mut self, settings: &Settings) -> Result<(), Error>;
