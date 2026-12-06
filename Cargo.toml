@@ -4,4 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "thread-pool", "x11", "wayland"] }
+anyhow = "1"
+directories = "6"
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "tokio", "x11", "wayland"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup"] }
+tempfile = "3"
